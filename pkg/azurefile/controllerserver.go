@@ -1267,6 +1267,12 @@ func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequ
 	if len(req.SnapshotId) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "Snapshot ID must be provided")
 	}
+
+	// Without this check, GetInfoFromSnapshotID cannot parse an MFS ID, so the call returns success below and orphans the snapshot.
+	if isMFSResourceID(req.SnapshotId) {
+		return nil, newUnsupportedSnapshotIDError(req.SnapshotId)
+	}
+
 	rgName, accountName, fileShareName, snapshot, subsID, err := GetInfoFromSnapshotID(req.SnapshotId)
 	if fileShareName == "" || err != nil {
 		// According to CSI Driver Sanity Tester, should succeed when an invalid snapshot id is used
