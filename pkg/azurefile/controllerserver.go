@@ -944,6 +944,11 @@ func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest)
 	}
 	defer d.volumeLocks.Release(volumeID)
 
+	// Without this check, GetFileShareInfo cannot parse an MFS ID, so the call returns success below and orphans the share.
+	if isMFSResourceID(volumeID) {
+		return nil, newUnsupportedHandleError(volumeID)
+	}
+
 	resourceGroupName, accountName, fileShareName, _, secretNamespace, subsID, err := GetFileShareInfo(volumeID)
 	if err != nil {
 		// According to CSI Driver Sanity Tester, should succeed when an invalid volume id is used

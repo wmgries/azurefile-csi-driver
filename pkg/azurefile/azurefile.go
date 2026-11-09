@@ -1171,6 +1171,21 @@ func isSupportedFSGroupChangePolicy(policy string) bool {
 	return false
 }
 
+// isMFSResourceID returns true if id is an ARM resource ID of a Microsoft.FileShares resource. The check is loose
+// on purpose: an ID that names the provider must not reach GetFileShareInfo, also when it is not well formed.
+// DeleteVolume returns success for an ID that GetFileShareInfo cannot parse, so Kubernetes would forget a volume
+// whose file share stays in Azure, for example when a release without MFS support serves a volume that a newer
+// release created.
+func isMFSResourceID(id string) bool {
+	lowerID := strings.ToLower(id)
+	return strings.HasPrefix(lowerID, "/subscriptions/") && strings.Contains(lowerID, "/providers/microsoft.fileshares/")
+}
+
+// newUnsupportedHandleError is returned for a volume or snapshot ID that this driver version cannot handle.
+func newUnsupportedHandleError(id string) error {
+	return status.Errorf(codes.InvalidArgument, "volume handle %s has a format that this driver version does not support: update the driver", id)
+}
+
 // CreateFileShare creates a file share
 func (d *Driver) CreateFileShare(ctx context.Context, accountOptions *storage.AccountOptions, shareOptions *ShareOptions, secrets map[string]string, useDataPlaneAPI string) error {
 	return wait.ExponentialBackoff(getBackOff(d.cloud.Config), func() (bool, error) {
