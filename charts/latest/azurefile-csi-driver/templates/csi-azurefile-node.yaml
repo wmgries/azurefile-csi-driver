@@ -222,6 +222,7 @@ spec:
             - "--allow-inline-volume-key-access-with-identity={{ .Values.node.allowInlineVolumeKeyAccessWithIdentity }}"
             - "--metrics-address=0.0.0.0:{{ .Values.node.metricsPort }}"
             - "--enable-kata-cc-mount={{ .Values.node.enableKataCCMount }}"
+            - "--enable-microsoft-fileshares={{ include "azurefile.enableMicrosoftFileShares" . }}"
             - "--use-aznfs-for-nfs-mounts={{ and .Values.node.useAZNFSForNFSMounts .Values.node.azurefileProxy.enabled }}"
           livenessProbe:
             failureThreshold: 5

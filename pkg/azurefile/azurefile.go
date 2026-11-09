@@ -292,6 +292,7 @@ type Driver struct {
 	appendActimeoOption                    bool
 	printVolumeStatsCallLogs               bool
 	enableKataCCMount                      bool
+	enableMicrosoftFileShares              bool
 	useWinCIMAPI                           bool
 	mounter                                *mount.SafeFormatAndMount
 	server                                 *grpc.Server
@@ -365,6 +366,7 @@ func NewDriver(options *DriverOptions) *Driver {
 	driver.enableVolumeMountGroup = options.EnableVolumeMountGroup
 	driver.enableGetVolumeStats = options.EnableGetVolumeStats
 	driver.enableKataCCMount = options.EnableKataCCMount
+	driver.enableMicrosoftFileShares = options.EnableMicrosoftFileShares
 	driver.appendMountErrorHelpLink = options.AppendMountErrorHelpLink
 	driver.mountPermissions = options.MountPermissions
 	driver.fsGroupChangePolicy = options.FSGroupChangePolicy

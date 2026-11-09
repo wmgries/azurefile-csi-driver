@@ -47,3 +47,14 @@ imagePullSecrets:
 {{- end }}
 {{- end }}
 {{- end -}}
+
+{{/* The value of the Microsoft.FileShares gate. helm upgrade --reuse-values takes the values of the old release in place
+of the defaults of this chart, so a release that was made before the value existed has none, and the driver needs a
+boolean after the equals sign. The default is the one of values.yaml. */}}
+{{- define "azurefile.enableMicrosoftFileShares" -}}
+{{- if hasKey .Values.feature "enableMicrosoftFileShares" -}}
+{{- .Values.feature.enableMicrosoftFileShares -}}
+{{- else -}}
+false
+{{- end -}}
+{{- end -}}

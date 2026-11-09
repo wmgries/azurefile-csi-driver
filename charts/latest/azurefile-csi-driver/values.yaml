@@ -169,6 +169,8 @@ snapshot:
 feature:
   enableGetVolumeStats: true
   enableVolumeMountGroup: true
+  # the default is also in the helper azurefile.enableMicrosoftFileShares of templates/_helpers.tpl
+  enableMicrosoftFileShares: false
   fsGroupPolicy: ReadWriteOnceWithFSType
   requiresRepublish: true
   serviceAccountTokenInSecrets: false

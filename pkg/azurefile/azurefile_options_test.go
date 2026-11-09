@@ -35,3 +35,35 @@ func TestDriverOptions_AddFlags(t *testing.T) {
 		t.Errorf("DriverOptions.AddFlags() = %v, want %v", count, typeInfo.NumField())
 	}
 }
+
+func TestDriverOptions_EnableMicrosoftFileShares(t *testing.T) {
+	tests := []struct {
+		desc     string
+		args     []string
+		expected bool
+	}{
+		{
+			desc:     "off by default",
+			args:     []string{},
+			expected: false,
+		},
+		{
+			desc:     "on with the flag",
+			args:     []string{"--enable-microsoft-fileshares=true"},
+			expected: true,
+		},
+	}
+
+	for _, test := range tests {
+		o := &DriverOptions{}
+		if err := o.AddFlags().Parse(test.args); err != nil {
+			t.Fatalf("test case: %s, failed to parse flags: %v", test.desc, err)
+		}
+		if o.EnableMicrosoftFileShares != test.expected {
+			t.Errorf("test case: %s, EnableMicrosoftFileShares = %v, want %v", test.desc, o.EnableMicrosoftFileShares, test.expected)
+		}
+		if got := NewDriver(o).enableMicrosoftFileShares; got != test.expected {
+			t.Errorf("test case: %s, driver enableMicrosoftFileShares = %v, want %v", test.desc, got, test.expected)
+		}
+	}
+}
