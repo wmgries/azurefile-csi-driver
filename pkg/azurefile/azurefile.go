@@ -1181,9 +1181,14 @@ func isMFSResourceID(id string) bool {
 	return strings.HasPrefix(lowerID, "/subscriptions/") && strings.Contains(lowerID, "/providers/microsoft.fileshares/")
 }
 
-// newUnsupportedHandleError is returned for a volume or snapshot ID that this driver version cannot handle.
+// newUnsupportedHandleError is returned for a volume handle that this driver version cannot handle.
 func newUnsupportedHandleError(id string) error {
 	return status.Errorf(codes.InvalidArgument, "volume handle %s has a format that this driver version does not support: update the driver", id)
+}
+
+// newUnsupportedSnapshotIDError is returned for a snapshot ID that this driver version cannot handle.
+func newUnsupportedSnapshotIDError(id string) error {
+	return status.Errorf(codes.InvalidArgument, "snapshot ID %s has a format that this driver version does not support: update the driver", id)
 }
 
 // CreateFileShare creates a file share

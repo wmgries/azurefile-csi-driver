@@ -2955,6 +2955,10 @@ var _ = ginkgo.DescribeTable("DeleteSnapshot", func(req *csi.DeleteSnapshotReque
 		SnapshotId: "rg#f5713de20cde511e8ba4900#fileShareName#diskname.vhd#2019-08-22T07:17:53.0000000Z",
 		Secrets:    map[string]string{},
 	}, nil),
+	ginkgo.Entry("Microsoft.FileShares snapshot ID is rejected, not silently deleted", &csi.DeleteSnapshotRequest{
+		SnapshotId: "/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z/fileShareSnapshots/s",
+	}, status.Error(codes.InvalidArgument, "snapshot ID /subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z/fileShareSnapshots/s has a format that this driver version does not support: update the driver"),
+	),
 )
 
 var _ = ginkgo.Describe("TestControllerExpandVolume", func() {
