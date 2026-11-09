@@ -1019,6 +1019,11 @@ func (d *Driver) ValidateVolumeCapabilities(ctx context.Context, req *csi.Valida
 	if len(volumeID) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "Volume ID not provided")
 	}
+
+	if isMFSResourceID(volumeID) {
+		return nil, newUnsupportedHandleError(volumeID)
+	}
+
 	volCaps := req.GetVolumeCapabilities()
 	if len(volCaps) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "Volume capabilities not provided")
@@ -1095,6 +1100,10 @@ func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequ
 	}
 	if len(sourceVolumeID) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "CreateSnapshot Source Volume ID must be provided")
+	}
+
+	if isMFSResourceID(sourceVolumeID) {
+		return nil, newUnsupportedHandleError(sourceVolumeID)
 	}
 
 	rgName, accountName, fileShareName, _, _, subsID, err := GetFileShareInfo(sourceVolumeID) //nolint:dogsled
@@ -1466,6 +1475,11 @@ func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.Controller
 	if len(volumeID) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "Volume ID missing in request")
 	}
+
+	if isMFSResourceID(volumeID) {
+		return nil, newUnsupportedHandleError(volumeID)
+	}
+
 	capacityBytes := req.GetCapacityRange().GetRequiredBytes()
 	if capacityBytes == 0 {
 		return nil, status.Error(codes.InvalidArgument, "volume capacity range missing in request")
@@ -1780,6 +1794,11 @@ func (d *Driver) ControllerModifyVolume(ctx context.Context, req *csi.Controller
 	if len(volumeID) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "Volume ID missing in request")
 	}
+
+	if isMFSResourceID(volumeID) {
+		return nil, newUnsupportedHandleError(volumeID)
+	}
+
 	if err := d.ValidateControllerServiceRequest(csi.ControllerServiceCapability_RPC_MODIFY_VOLUME); err != nil {
 		return nil, err
 	}
