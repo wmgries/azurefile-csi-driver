@@ -2216,6 +2216,29 @@ var _ = ginkgo.Describe("TestDeleteVolume", func() {
 
 		})
 	})
+	ginkgo.DescribeTable("Microsoft.FileShares volume ID",
+		func(ctx context.Context, volumeID string, expectUnsupported bool) {
+			d.Cap = []*csi.ControllerServiceCapability{
+				{
+					Type: &csi.ControllerServiceCapability_Rpc{
+						Rpc: &csi.ControllerServiceCapability_RPC{Type: csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME},
+					},
+				},
+			}
+			_, err := d.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: volumeID, Secrets: map[string]string{}})
+			if expectUnsupported {
+				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
+				gomega.Expect(status.Convert(err).Message()).To(gomega.Equal(
+					"volume handle " + volumeID + " has a format that this driver version does not support: update the driver"))
+			} else {
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			}
+		},
+		ginkgo.Entry("mixed case MFS ID is rejected, not silently deleted",
+			"/Subscriptions/x/resourceGroups/y/providers/Microsoft.FILESHARES/fileShares/z", true),
+		ginkgo.Entry("classic static PV ID still succeeds",
+			"/subscriptions/x/resourceGroups/y/providers/Microsoft.Storage/storageAccounts/a/fileServices/default/shares/s", false),
+	)
 	ginkgo.When("Delete file share returns error", func() {
 		ginkgo.It("should fail", func(ctx context.Context) {
 			req := &csi.DeleteVolumeRequest{
@@ -2253,6 +2276,16 @@ var _ = ginkgo.Describe("TestDeleteVolume", func() {
 		})
 	})
 })
+
+var _ = ginkgo.DescribeTable("isMFSResourceID", func(id string, expected bool) {
+	gomega.Expect(isMFSResourceID(id)).To(gomega.Equal(expected))
+},
+	ginkgo.Entry("MFS file share", "/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z", true),
+	ginkgo.Entry("MFS snapshot", "/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z/fileShareSnapshots/s", true),
+	ginkgo.Entry("classic ARM share ID", "/subscriptions/x/resourceGroups/y/providers/Microsoft.Storage/storageAccounts/a/fileServices/default/shares/s", false),
+	ginkgo.Entry("no subscriptions prefix", "/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z", false),
+	ginkgo.Entry("MFS ID not at the start", "x/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z", false),
+)
 
 var _ = ginkgo.Describe("TestCopyVolume", func() {
 	var ctrl *gomock.Controller
