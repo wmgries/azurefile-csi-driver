@@ -169,6 +169,7 @@ snapshot:
 feature:
   enableGetVolumeStats: true
   enableVolumeMountGroup: true
+  enableMicrosoftFileShares: false
   fsGroupPolicy: ReadWriteOnceWithFSType
   requiresRepublish: true
   serviceAccountTokenInSecrets: false

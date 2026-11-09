@@ -131,6 +131,7 @@ spec:
             - "--user-agent-suffix={{ .Values.driver.userAgentSuffix }}"
             - "--allow-empty-cloud-config={{ .Values.node.allowEmptyCloudConfig }}"
             - "--enable-get-volume-stats={{ .Values.feature.enableGetVolumeStats }}"
+            - "--enable-microsoft-fileshares={{ .Values.feature.enableMicrosoftFileShares }}"
             - "--enable-windows-host-process=true"
             - "--metrics-address=0.0.0.0:{{ .Values.node.metricsPort }}"
           env:

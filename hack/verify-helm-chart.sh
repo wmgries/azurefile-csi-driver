@@ -101,3 +101,28 @@ snapshot_controller_image="$(get_image_from_helm_chart ".snapshot.image.csiSnaps
 validate_image "${expected_snapshot_controller_image}" "${snapshot_controller_image}"
 
 echo "Images in deploy/ matches those in the latest helm chart."
+
+# The controller and every node, Linux and Windows, must get the same --enable-microsoft-fileshares setting.
+function validate_enable_microsoft_fileshares() {
+  local -r expected="${1}"
+  shift
+  local manifests workload kind name args
+  manifests="$(helm template "${PKG_ROOT}/charts/latest/azurefile-csi-driver" "$@")"
+  for workload in "Deployment csi-azurefile-controller" "DaemonSet csi-azurefile-node" "DaemonSet csi-azurefile-node-win"; do
+    read -r kind name <<< "${workload}"
+    # Collect every gate argument, so that a later duplicate cannot override the expected one.
+    args="$(echo "${manifests}" | yq -r "select(.kind == \"${kind}\" and .metadata.name == \"${name}\") | .spec.template.spec.containers[] | select(.name == \"azurefile\") | .args[] | select(startswith(\"--enable-microsoft-fileshares\"))")"
+    if [[ "${args}" != "--enable-microsoft-fileshares=${expected}" ]]; then
+      echo "Expected exactly one --enable-microsoft-fileshares=${expected} in the azurefile container of ${kind} ${name}, with helm args: $*"
+      exit 1
+    fi
+  done
+}
+
+echo "Checking --enable-microsoft-fileshares in the helm chart"
+# The Windows node has two templates, and the value of windows.useHostProcessContainers selects one.
+for host_process in true false; do
+  validate_enable_microsoft_fileshares false --set "windows.useHostProcessContainers=${host_process}"
+  validate_enable_microsoft_fileshares true --set "windows.useHostProcessContainers=${host_process}" --set feature.enableMicrosoftFileShares=true
+done
+echo "--enable-microsoft-fileshares matches the helm value in the controller and the Linux and Windows nodes."

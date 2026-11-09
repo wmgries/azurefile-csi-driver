@@ -200,6 +200,7 @@ spec:
             - "--custom-user-agent={{ .Values.driver.customUserAgent }}"
             - "--user-agent-suffix={{ .Values.driver.userAgentSuffix }}"
             - "--allow-empty-cloud-config={{ .Values.controller.allowEmptyCloudConfig }}"
+            - "--enable-microsoft-fileshares={{ .Values.feature.enableMicrosoftFileShares }}"
           ports:
             - containerPort: {{ .Values.controller.metricsPort }}
               name: metrics
