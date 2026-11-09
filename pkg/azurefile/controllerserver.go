@@ -99,6 +99,14 @@ func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest)
 		return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("CreateVolume Volume capabilities not valid: %v", err))
 	}
 
+	// The classic code cannot copy from an MFS source. Fail before it creates a file share.
+	if snapshotID := req.GetVolumeContentSource().GetSnapshot().GetSnapshotId(); isMFSResourceID(snapshotID) {
+		return nil, newUnsupportedSnapshotIDError(snapshotID)
+	}
+	if sourceVolumeID := req.GetVolumeContentSource().GetVolume().GetVolumeId(); isMFSResourceID(sourceVolumeID) {
+		return nil, newUnsupportedHandleError(sourceVolumeID)
+	}
+
 	capacityBytes := req.GetCapacityRange().GetRequiredBytes()
 	requestGiB := util.RoundUpGiB(capacityBytes)
 	if requestGiB == 0 {

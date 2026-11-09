@@ -2325,6 +2325,31 @@ var _ = ginkgo.DescribeTable("Microsoft.FileShares volume ID in other controller
 	}),
 )
 
+var _ = ginkgo.DescribeTable("Microsoft.FileShares content source in CreateVolume",
+	func(ctx context.Context, source *csi.VolumeContentSource, wantMessage string) {
+		_, err := NewFakeDriver().CreateVolume(ctx, &csi.CreateVolumeRequest{
+			Name:                "vol",
+			VolumeCapabilities:  mfsTestVolumeCaps,
+			VolumeContentSource: source,
+		})
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
+		gomega.Expect(status.Convert(err).Message()).To(gomega.Equal(wantMessage))
+	},
+	ginkgo.Entry("snapshot source", &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Snapshot{
+		Snapshot: &csi.VolumeContentSource_SnapshotSource{
+			SnapshotId: "/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z/fileShareSnapshots/s"},
+	}}, "snapshot ID /subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z/fileShareSnapshots/s has a format that this driver version does not support: update the driver"),
+	ginkgo.Entry("volume source", &csi.VolumeContentSource{Type: &csi.VolumeContentSource_Volume{
+		Volume: &csi.VolumeContentSource_VolumeSource{
+			VolumeId: "/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z"},
+	}}, "volume handle /subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z has a format that this driver version does not support: update the driver"),
+)
+
+var mfsTestVolumeCaps = []*csi.VolumeCapability{{
+	AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+	AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+}}
+
 var _ = ginkgo.Describe("TestCopyVolume", func() {
 	var ctrl *gomock.Controller
 	var d *Driver
