@@ -1140,6 +1140,8 @@ func TestNodeStageVolume(t *testing.T) {
 	}
 	errorSource := `\\test_servername\test_sharename`
 	errorSourceNFS := `test_servername.file.core.windows.net:/test_servername/test_sharename`
+	mfsVolumeID := "/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z"
+	errMFSVolumeID := status.Error(codes.InvalidArgument, "volume handle "+mfsVolumeID+" has a format that this driver version does not support: update the driver")
 
 	secrets := map[string]string{
 		"accountname": "k8s",
@@ -1465,6 +1467,33 @@ func TestNodeStageVolume(t *testing.T) {
 				"smb mapping failed with error: rpc error: code = Unknown desc = NewSmbGlobalMapping failed.",
 				errorSource, sourceTest),
 			expectedErr: testutil.TestError{},
+		},
+		{
+			desc: "[Error] Microsoft.FileShares volume ID without storageAccount",
+			req: &csi.NodeStageVolumeRequest{VolumeId: mfsVolumeID, StagingTargetPath: sourceTest,
+				VolumeCapability: &stdVolCap,
+				VolumeContext: map[string]string{
+					protocolField:   "nfs",
+					shareNameField:  "test_sharename",
+					serverNameField: "test_servername",
+				}},
+			expectedErr: testutil.TestError{
+				DefaultError: errMFSVolumeID,
+				WindowsError: errMFSVolumeID,
+			},
+		},
+		{
+			desc: "[Success] Microsoft.FileShares volume ID with server, shareName, and storageAccount",
+			req: &csi.NodeStageVolumeRequest{VolumeId: mfsVolumeID, StagingTargetPath: sourceTest,
+				VolumeCapability: &stdVolCap,
+				VolumeContext: map[string]string{
+					"Protocol":       "nfs",
+					"ShareName":      "test_sharename",
+					"Server":         "fs-abc.z22.file.storage.azure.net",
+					"StorageAccount": "fs-abc",
+				}},
+			skipOnWindows: true,
+			expectedErr:   testutil.TestError{},
 		},
 		{
 			desc: "[Error] NFS + use-aznfs-for-nfs-mounts requires azurefile-proxy",
@@ -2212,6 +2241,15 @@ func TestNodeUnstageVolume(t *testing.T) {
 		{
 			desc: "[Success] Valid request",
 			req:  &csi.NodeUnstageVolumeRequest{StagingTargetPath: targetFile, VolumeId: "vol_1"},
+			setup: func() {
+				d.isKataNode = true
+				mockDirectVolume.EXPECT().Remove(targetFile).Return(nil)
+			},
+			expectedErr: testutil.TestError{},
+		},
+		{
+			desc: "[Success] Microsoft.FileShares volume ID is not rejected, so unmount works after a rollback",
+			req:  &csi.NodeUnstageVolumeRequest{StagingTargetPath: targetFile, VolumeId: "/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z"},
 			setup: func() {
 				d.isKataNode = true
 				mockDirectVolume.EXPECT().Remove(targetFile).Return(nil)

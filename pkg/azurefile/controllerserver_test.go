@@ -2287,6 +2287,44 @@ var _ = ginkgo.DescribeTable("isMFSResourceID", func(id string, expected bool) {
 	ginkgo.Entry("MFS ID not at the start", "x/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z", false),
 )
 
+var _ = ginkgo.DescribeTable("Microsoft.FileShares volume ID in other controller RPCs",
+	func(ctx context.Context, call func(ctx context.Context, d *Driver, id string) error) {
+		const id = "/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z"
+		err := call(ctx, NewFakeDriver(), id)
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
+		gomega.Expect(status.Convert(err).Message()).To(gomega.Equal(
+			"volume handle " + id + " has a format that this driver version does not support: update the driver"))
+	},
+	ginkgo.Entry("ControllerExpandVolume", func(ctx context.Context, d *Driver, id string) error {
+		_, err := d.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{
+			VolumeId:      id,
+			CapacityRange: &csi.CapacityRange{RequiredBytes: 10 * 1024 * 1024 * 1024},
+		})
+		return err
+	}),
+	ginkgo.Entry("ControllerModifyVolume", func(ctx context.Context, d *Driver, id string) error {
+		d.AddControllerServiceCapabilities([]csi.ControllerServiceCapability_RPC_Type{csi.ControllerServiceCapability_RPC_MODIFY_VOLUME})
+		_, err := d.ControllerModifyVolume(ctx, &csi.ControllerModifyVolumeRequest{
+			VolumeId:          id,
+			MutableParameters: map[string]string{"provisionedIOPS": "3000"},
+		})
+		return err
+	}),
+	ginkgo.Entry("ValidateVolumeCapabilities", func(ctx context.Context, d *Driver, id string) error {
+		_, err := d.ValidateVolumeCapabilities(ctx, &csi.ValidateVolumeCapabilitiesRequest{
+			VolumeId: id,
+			VolumeCapabilities: []*csi.VolumeCapability{{
+				AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+			}},
+		})
+		return err
+	}),
+	ginkgo.Entry("CreateSnapshot source volume ID", func(ctx context.Context, d *Driver, id string) error {
+		_, err := d.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{Name: "snap", SourceVolumeId: id})
+		return err
+	}),
+)
+
 var _ = ginkgo.Describe("TestCopyVolume", func() {
 	var ctrl *gomock.Controller
 	var d *Driver
