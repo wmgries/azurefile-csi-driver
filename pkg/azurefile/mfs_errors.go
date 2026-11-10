@@ -1,0 +1,123 @@
+/*
+Copyright 2026 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package azurefile
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/policy/retryrepectthrottled"
+)
+
+const (
+	armCodeAuthorizationFailed             = "AuthorizationFailed"
+	armCodeMissingSubscriptionRegistration = "MissingSubscriptionRegistration"
+	armCodeLocationNotAvailable            = "LocationNotAvailableForResourceType"
+
+	// The Microsoft.FileShares service writes its own error codes as signed decimal strings of the
+	// 32-bit value, for example 0x80F01003 as "-2131750909".
+	mfsCodeFileShareLimitReached = "-2131750909" // 0x80F01003, too many file shares in the subscription
+	mfsCodePreconditionFailed    = "-2134347744" // 0x80C87020, a generic code that many validations use
+
+	// The message of the precondition error for a decrease that is not allowed yet.
+	mfsDowngradeNotAllowedMessage = "cannot be downgraded at this time"
+)
+
+// toMFSStatusError maps an error from a Microsoft.FileShares ARM call to a gRPC status. The message is
+// the ARM message, the file share resource ID, and for some errors a hint on how to fix it.
+// A long-running operation that fails returns the HTTP status of the status poll (200), so the error
+// code decides before the HTTP status does.
+func toMFSStatusError(err error, resourceID string) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return newMFSStatusError(codes.DeadlineExceeded, err.Error(), resourceID, "")
+	}
+
+	// The azclient throttling policy returns this error and not a ResponseError, after the retries ended.
+	// The code is Unavailable and not ResourceExhausted. The throttle can come from a status poll after ARM
+	// accepted the write, and external-provisioner treats Unavailable, not ResourceExhausted, as possibly in progress.
+	if errors.Is(err, retryrepectthrottled.ErrTooManyRequest) {
+		return newMFSStatusError(codes.Unavailable, err.Error(), resourceID, "")
+	}
+
+	var respErr *azcore.ResponseError
+	if !errors.As(err, &respErr) {
+		return newMFSStatusError(codes.Internal, err.Error(), resourceID, "")
+	}
+
+	message := getMFSErrorMessage(respErr)
+	switch {
+	case respErr.ErrorCode == mfsCodeFileShareLimitReached:
+		return newMFSStatusError(codes.ResourceExhausted, message, resourceID,
+			"Delete file shares that are not used, or use another subscription.")
+	case respErr.ErrorCode == armCodeMissingSubscriptionRegistration:
+		return newMFSStatusError(codes.FailedPrecondition, message, resourceID,
+			`Register the resource provider that the message names, for example with "az provider register --namespace Microsoft.FileShares".`)
+	case respErr.ErrorCode == armCodeAuthorizationFailed || respErr.StatusCode == http.StatusForbidden:
+		return newMFSStatusError(codes.PermissionDenied, message, resourceID,
+			"Assign a role that includes Microsoft.FileShares/fileShares/* on that scope.")
+	case respErr.ErrorCode == armCodeLocationNotAvailable:
+		return newMFSStatusError(codes.InvalidArgument, message, resourceID,
+			"Set location to a region where Microsoft.FileShares is available, or remove resourceProvider to create a classic file share.")
+	case respErr.ErrorCode == mfsCodePreconditionFailed && strings.Contains(message, mfsDowngradeNotAllowedMessage):
+		return newMFSStatusError(codes.FailedPrecondition, message, resourceID, "Try again after the next allowed time.")
+	case respErr.StatusCode == http.StatusTooManyRequests:
+		return newMFSStatusError(codes.Unavailable, message, resourceID, "")
+	case respErr.StatusCode == http.StatusNotFound:
+		return newMFSStatusError(codes.NotFound, message, resourceID, "")
+	}
+	return newMFSStatusError(codes.Internal, message, resourceID, "")
+}
+
+// newMFSStatusError returns the status error with the message format of every Microsoft.FileShares error: the ARM
+// message, then "File share <ID>.", then the hint, if there is one.
+func newMFSStatusError(code codes.Code, message, resourceID, hint string) error {
+	text := fmt.Sprintf("%s. File share %s.", strings.TrimRight(strings.TrimSpace(message), ". "), resourceID)
+	if hint != "" {
+		text += " " + hint
+	}
+	return status.Error(code, text)
+}
+
+// getMFSErrorMessage returns error.message from the ARM error body. The full text of a ResponseError
+// has the whole request and response, which is too long for a gRPC message.
+func getMFSErrorMessage(respErr *azcore.ResponseError) string {
+	if respErr.RawResponse != nil {
+		if body, err := runtime.Payload(respErr.RawResponse); err == nil {
+			var parsed struct {
+				Error struct {
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if json.Unmarshal(body, &parsed) == nil && parsed.Error.Message != "" {
+				return parsed.Error.Message
+			}
+		}
+	}
+	return fmt.Sprintf("ARM returned HTTP status %d with error code %q", respErr.StatusCode, respErr.ErrorCode)
+}
