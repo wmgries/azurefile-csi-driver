@@ -29,6 +29,10 @@ const (
 	mediaTierField  = "mediatier"
 	redundancyField = "redundancy"
 
+	// mfsVolumeNameTag is the tag that holds the CSI volume name on a file share that the driver created.
+	// Do not change the key. The driver tells its own file shares from the others by this key.
+	mfsVolumeNameTag = "k8s-azure-csi-volume-name"
+
 	mfsFileSharesType         = "fileShares"
 	mfsFileShareSnapshotsType = "fileShareSnapshots"
 )

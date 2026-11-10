@@ -72,13 +72,12 @@ func TestParseMFSCreateParametersExplicitValues(t *testing.T) {
 		"provisionedBandwidth":             "200",
 		"rootSquashType":                   "RootSquash",
 		"encryptInTransit":                 "false",
-		"publicNetworkAccess":              "Disabled",
-		"networkEndpointType":              "privateEndpoint",
+		"publicNetworkAccess":              "Enabled",
+		"networkEndpointType":              "serviceEndpoint",
 		"vnetResourceGroup":                "vnet-rg",
 		"vnetName":                         "vnet",
 		"subnetName":                       "subnet",
 		"vnetLinkName":                     "link",
-		"privateDNSZoneResourceGroup":      "dns-rg",
 		"tags":                             "a=1;b=2",
 		"tagValueDelimiter":                ";",
 		"mountPermissions":                 "0777",
@@ -100,13 +99,12 @@ func TestParseMFSCreateParametersExplicitValues(t *testing.T) {
 		ProvisionedThroughputMiBPerSec: 200,
 		RootSquash:                     to.Ptr(armfileshares.ShareRootSquashRootSquash),
 		EncryptInTransit:               false,
-		PublicNetworkAccess:            to.Ptr(armfileshares.PublicNetworkAccessDisabled),
-		NetworkEndpointType:            "privateEndpoint",
+		PublicNetworkAccess:            to.Ptr(armfileshares.PublicNetworkAccessEnabled),
+		NetworkEndpointType:            "serviceendpoint", // The value is not case sensitive, so the options have the driver's spelling.
 		VNetResourceGroup:              "vnet-rg",
 		VNetName:                       "vnet",
 		SubnetName:                     "subnet",
 		VNetLinkName:                   "link",
-		PrivateDNSZoneResourceGroup:    "dns-rg",
 		Tags:                           map[string]string{"a": "1", "b": "2"},
 		FolderName:                     "claim-dir",
 	}, options)
@@ -167,8 +165,8 @@ func TestParseMFSCreateParametersNamesAndInvalidValues(t *testing.T) {
 		},
 		{
 			name:        "a parameter that is not known",
-			parameters:  map[string]string{"skuName": "Premium_LRS"},
-			wantMessage: `invalid parameter "skuName" in storage class`,
+			parameters:  map[string]string{"notAParameter": "x"},
+			wantMessage: `invalid parameter "notAParameter" in storage class`,
 		},
 		{
 			// The node rejects this folder name later, so the volume would be created and never mount.
@@ -203,6 +201,154 @@ func TestParseMFSCreateParametersNamesAndInvalidValues(t *testing.T) {
 			}
 			assert.NoError(t, err)
 			assert.Equal(t, test.wantName, options.ShareName)
+		})
+	}
+}
+
+func TestParseMFSCreateParametersRejectedValues(t *testing.T) {
+	tests := []struct {
+		name        string
+		parameters  map[string]string
+		wantMessage string
+	}{
+		// Three of the guidance categories. Every key in the table gets the same message format, and a key that is not in
+		// the table gets the unknown parameter error.
+		{
+			// The key is not case sensitive, and the message has the key as the customer wrote it.
+			name:        "storage account, with a mixed case key",
+			parameters:  map[string]string{"StorageAccount": "acct"},
+			wantMessage: `parameter "StorageAccount" is not supported when resourceProvider is Microsoft.FileShares: Microsoft.FileShares file shares are top-level resources and do not use storage accounts, remove the parameter`,
+		},
+		{
+			name:        "create folder",
+			parameters:  map[string]string{"createFolderIfNotExist": "true"},
+			wantMessage: `parameter "createFolderIfNotExist" is not supported when resourceProvider is Microsoft.FileShares: the driver creates the folder with FileREST and a storage account key, and Microsoft.FileShares does not support either, remove the parameter, and create the folder from a pod that mounts the file share`,
+		},
+		{
+			name:        "SMB only",
+			parameters:  map[string]string{"diskName": "disk.vhd"},
+			wantMessage: `parameter "diskName" is not supported when resourceProvider is Microsoft.FileShares: the parameter applies to SMB only and Microsoft.FileShares supports NFS only, remove the parameter, or remove resourceProvider to create a classic SMB file share`,
+		},
+		// The value checks.
+		{
+			name:        "protocol smb",
+			parameters:  map[string]string{"protocol": "smb"},
+			wantMessage: `protocol "smb" is not supported when resourceProvider is Microsoft.FileShares: Microsoft.FileShares supports NFS only, use protocol "nfs", or remove resourceProvider to create a classic SMB file share`,
+		},
+		{
+			// Classic lets fsType win here and makes the volume NFS. A mismatch is an error for Microsoft.FileShares.
+			name:        "fsType nfs with protocol smb is not an NFS volume",
+			parameters:  map[string]string{"fsType": "nfs", "protocol": "smb"},
+			wantMessage: `protocol "smb" is not supported when resourceProvider is Microsoft.FileShares: Microsoft.FileShares supports NFS only, use protocol "nfs", or remove resourceProvider to create a classic SMB file share`,
+		},
+		{
+			name:        "fsType for a disk",
+			parameters:  map[string]string{"fsType": "ext4"},
+			wantMessage: `fsType "ext4" is not supported when resourceProvider is Microsoft.FileShares: the driver puts disk file systems in a VHD on an SMB file share, remove fsType, or set it to "nfs"`,
+		},
+		{
+			// cifs is a valid classic value for SMB, and it is not a disk file system.
+			name:        "fsType for SMB",
+			parameters:  map[string]string{"fsType": "cifs"},
+			wantMessage: `fsType "cifs" is not supported when resourceProvider is Microsoft.FileShares: Microsoft.FileShares supports NFS only, remove fsType, or set it to "nfs"`,
+		},
+		{
+			// The node rejects this value when it mounts, so the volume would be created and never mount.
+			name:        "fsGroupChangePolicy that does not exist",
+			parameters:  map[string]string{"fsGroupChangePolicy": "Sometimes"},
+			wantMessage: `fsGroupChangePolicy(Sometimes) is not supported, supported fsGroupChangePolicy list: [None Always OnRootMismatch]`,
+		},
+		{
+			// A parameter that has no effect without a private endpoint is an error, as in classic.
+			name:        "private DNS zone without a private endpoint",
+			parameters:  map[string]string{"privateDNSZoneResourceGroup": "dns-rg"},
+			wantMessage: `privatednszoneresourcegroup(dns-rg) is only supported with private endpoint`,
+		},
+		{
+			name:        "media tier HDD",
+			parameters:  map[string]string{"mediaTier": "HDD"},
+			wantMessage: `mediaTier "HDD" is not supported by Microsoft.FileShares yet: use "SSD"`,
+		},
+		{
+			name:        "geo redundancy",
+			parameters:  map[string]string{"redundancy": "Geo"},
+			wantMessage: `redundancy "Geo" is not supported by Microsoft.FileShares yet: use "Local" or "Zone"`,
+		},
+		{
+			name:        "public network access with a perimeter",
+			parameters:  map[string]string{"publicNetworkAccess": "SecuredByPerimeter"},
+			wantMessage: `publicNetworkAccess "SecuredByPerimeter" is not supported when resourceProvider is Microsoft.FileShares: use "Enabled" or "Disabled"`,
+		},
+		{
+			name:        "public network access disabled with a service endpoint",
+			parameters:  map[string]string{"publicNetworkAccess": "Disabled"},
+			wantMessage: `publicNetworkAccess "Disabled" blocks service endpoint access to a Microsoft.FileShares file share: set networkEndpointType to privateEndpoint, or set publicNetworkAccess to "Enabled"`,
+		},
+		{
+			// Disabled needs a private endpoint, so this fails too, and a volume never has no way to reach its file share.
+			name:        "a private endpoint, with public network access disabled",
+			parameters:  map[string]string{"networkEndpointType": "privateEndpoint", "publicNetworkAccess": "Disabled"},
+			wantMessage: `networkEndpointType "privateEndpoint" is not supported for Microsoft.FileShares in this driver version: use "serviceEndpoint", or update the driver`,
+		},
+		{
+			name:        "an endpoint type that does not exist",
+			parameters:  map[string]string{"networkEndpointType": "tunnel"},
+			wantMessage: `networkEndpointType "tunnel" is not supported when resourceProvider is Microsoft.FileShares: use "serviceEndpoint" or "privateEndpoint"`,
+		},
+		{
+			name:        "root squash that does not exist",
+			parameters:  map[string]string{"rootSquashType": "Everyone"},
+			wantMessage: `rootSquashType "Everyone" is not supported when resourceProvider is Microsoft.FileShares: use one of [AllSquash NoRootSquash RootSquash]`,
+		},
+		{
+			// A customer tag must not replace the ownership tag, because that lets a request take another volume's file share.
+			// The key has a space and a delimiter in front of it, so the check must run on the converted tags. A tag name
+			// is not case sensitive.
+			name:        "the ownership tag",
+			parameters:  map[string]string{"tags": "a=1; K8S-Azure-CSI-Volume-Name =other-volume", "tagValueDelimiter": ";"},
+			wantMessage: `tag "K8S-Azure-CSI-Volume-Name" in parameter "tags" is reserved for the driver when resourceProvider is Microsoft.FileShares: remove the tag`,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			options, err := parseMFSCreateParameters(test.parameters, "pvc-abc", 10, testMFSDefaults)
+			assert.Nil(t, options)
+			assert.Equal(t, codes.InvalidArgument, status.Code(err))
+			assert.Equal(t, test.wantMessage, status.Convert(err).Message())
+		})
+	}
+}
+
+func TestParseMFSCreateParametersAcceptedValues(t *testing.T) {
+	tests := []struct {
+		name           string
+		parameters     map[string]string
+		wantMediaTier  armfileshares.MediaTier
+		wantRedundancy armfileshares.Redundancy
+		wantRootSquash *armfileshares.ShareRootSquash
+	}{
+		{
+			// The values of mediaTier and redundancy are not case sensitive, and the request has the API's spelling.
+			name:           "media tier and redundancy in lower case",
+			parameters:     map[string]string{"mediaTier": "ssd", "redundancy": "zone"},
+			wantMediaTier:  armfileshares.MediaTierSSD,
+			wantRedundancy: armfileshares.RedundancyZone,
+		},
+		{
+			name:           "an empty media tier is the default, and the other valid values",
+			parameters:     map[string]string{"mediaTier": "", "redundancy": "Local", "rootSquashType": "NoRootSquash"},
+			wantMediaTier:  armfileshares.MediaTierSSD,
+			wantRedundancy: armfileshares.RedundancyLocal,
+			wantRootSquash: to.Ptr(armfileshares.ShareRootSquashNoRootSquash),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			options, err := parseMFSCreateParameters(test.parameters, "pvc-abc", 10, testMFSDefaults)
+			assert.NoError(t, err)
+			assert.Equal(t, test.wantMediaTier, options.MediaTier)
+			assert.Equal(t, test.wantRedundancy, options.Redundancy)
+			assert.Equal(t, test.wantRootSquash, options.RootSquash)
 		})
 	}
 }

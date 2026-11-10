@@ -19,6 +19,7 @@ package azurefile
 import (
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -26,7 +27,102 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 )
+
+// mfsUnsupportedParameter is the guidance for a StorageClass parameter that does not apply to Microsoft.FileShares.
+type mfsUnsupportedParameter struct {
+	reason string
+	fix    string
+}
+
+const mfsRemoveParameter = "remove the parameter"
+
+var (
+	mfsSMBOnly = mfsUnsupportedParameter{
+		reason: "the parameter applies to SMB only and " + microsoftFileShares + " supports NFS only",
+		fix:    "remove the parameter, or remove resourceProvider to create a classic SMB file share",
+	}
+	mfsNoStorageAccount = mfsUnsupportedParameter{
+		reason: microsoftFileShares + " file shares are top-level resources and do not use storage accounts",
+		fix:    mfsRemoveParameter,
+	}
+	mfsNoHostName = mfsUnsupportedParameter{
+		reason: microsoftFileShares + " sets the host name of each file share",
+		fix:    mfsRemoveParameter,
+	}
+	mfsNoAccountKey = mfsUnsupportedParameter{
+		reason: microsoftFileShares + " does not support storage account keys",
+		fix:    mfsRemoveParameter,
+	}
+	mfsNoAccessTier = mfsUnsupportedParameter{
+		reason: microsoftFileShares + " file shares use the provisioned v2 billing model",
+		fix:    "remove the parameter, and use provisionedIOPS and provisionedBandwidth to set performance",
+	}
+)
+
+// mfsUnsupportedParameters are the StorageClass parameters of the classic driver that do not apply to
+// Microsoft.FileShares, with the reason and the fix for each. The key is the lower case parameter name.
+var mfsUnsupportedParameters = map[string]mfsUnsupportedParameter{
+	skuNameField: {
+		reason: microsoftFileShares + " sets media tier and redundancy as separate parameters",
+		fix:    "use mediaTier and redundancy",
+	},
+	storageAccountTypeField: {
+		reason: microsoftFileShares + " sets media tier and redundancy as separate parameters",
+		fix:    "use mediaTier and redundancy",
+	},
+	shareAccessTierField: mfsNoAccessTier,
+	accessTierField:      mfsNoAccessTier,
+
+	storageAccountField:              mfsNoStorageAccount,
+	createAccountField:               mfsNoStorageAccount,
+	matchTagsField:                   mfsNoStorageAccount,
+	selectRandomMatchingAccountField: mfsNoStorageAccount,
+	accountQuotaField:                mfsNoStorageAccount,
+	enableLargeFileSharesField:       mfsNoStorageAccount,
+	accountAccessTierField:           mfsNoStorageAccount,
+	allowBlobPublicAccessField:       mfsNoStorageAccount,
+	allowCrossTenantReplicationField: mfsNoStorageAccount,
+
+	serverNameField:            mfsNoHostName,
+	storageEndpointSuffixField: mfsNoHostName,
+
+	allowSharedKeyAccessField: mfsNoAccountKey,
+	storeAccountKeyField:      mfsNoAccountKey,
+	getLatestAccountKeyField:  mfsNoAccountKey,
+	secretNameField:           mfsNoAccountKey,
+	secretNamespaceField:      mfsNoAccountKey,
+	useSecretCacheField:       mfsNoAccountKey,
+
+	useDataPlaneAPIField: {
+		reason: microsoftFileShares + " manages file shares through Azure Resource Manager only",
+		fix:    mfsRemoveParameter,
+	},
+	createFolderIfNotExistField: {
+		reason: "the driver creates the folder with FileREST and a storage account key, and " + microsoftFileShares + " does not support either",
+		fix:    "remove the parameter, and create the folder from a pod that mounts the file share",
+	},
+	requireInfraEncryptionField: {
+		reason: microsoftFileShares + " does not support infrastructure encryption yet",
+		fix:    "remove the parameter, or remove resourceProvider to create a classic file share",
+	},
+	disableDeleteRetentionPolicyField: {
+		reason: microsoftFileShares + " does not support soft-delete yet and does not keep deleted file shares",
+		fix:    mfsRemoveParameter,
+	},
+
+	diskNameField:                   mfsSMBOnly,
+	enableMultichannelField:         mfsSMBOnly,
+	clientIDField:                   mfsSMBOnly,
+	tenantIDField:                   mfsSMBOnly,
+	mountWithManagedIdentityField:   mfsSMBOnly,
+	mountWithWITokenField:           mfsSMBOnly,
+	mountWithOAuthTokenField:        mfsSMBOnly,
+	confidentialContainerLabelField: mfsSMBOnly,
+	runtimeClassHandlerField:        mfsSMBOnly,
+}
 
 // mfsShareNameRegexp is the name pattern of a Microsoft.FileShares file share, 3 to 63 characters, without the
 // rule that a name has no two hyphens in a row, because Go's regexp has no lookahead.
@@ -78,6 +174,8 @@ func parseMFSCreateParameters(parameters map[string]string, volumeName string, r
 		NetworkEndpointType: serviceEndpoint,
 	}
 	var shareName, shareNamePrefix, customTags, tagValueDelimiter, folderName, resourceGroup string
+	var mediaTier, redundancy, protocol, fsType, rootSquashType, publicNetworkAccess, networkEndpointType string
+	var fsGroupChangePolicy, privateDNSZoneResourceGroup string
 	var provisionedIOPerSec, provisionedThroughputMiBPerSec *int32
 	volumeMetadataReplaceMap := map[string]string{}
 
@@ -87,11 +185,13 @@ func parseMFSCreateParameters(parameters map[string]string, volumeName string, r
 		case resourceProviderField:
 			// The resource provider selects this code. It has no field here.
 		case mediaTierField:
-			options.MediaTier = armfileshares.MediaTier(v)
+			mediaTier = v
 		case redundancyField:
-			options.Redundancy = armfileshares.Redundancy(v)
-		case protocolField, fsTypeField:
-			// NFS is the only protocol.
+			redundancy = v
+		case protocolField:
+			protocol = v
+		case fsTypeField:
+			fsType = v
 		case locationField:
 			options.Location = v
 		case subscriptionIDField:
@@ -123,10 +223,7 @@ func parseMFSCreateParameters(parameters map[string]string, volumeName string, r
 			}
 			provisionedThroughputMiBPerSec = to.Ptr(int32(value))
 		case rootSquashTypeField:
-			if v != "" {
-				rootSquash := armfileshares.ShareRootSquash(v)
-				options.RootSquash = &rootSquash
-			}
+			rootSquashType = v
 		case encryptInTransitField:
 			value, err := strconv.ParseBool(v)
 			if err != nil {
@@ -134,14 +231,9 @@ func parseMFSCreateParameters(parameters map[string]string, volumeName string, r
 			}
 			options.EncryptInTransit = value
 		case publicNetworkAccessField:
-			if v != "" {
-				publicNetworkAccess := armfileshares.PublicNetworkAccess(v)
-				options.PublicNetworkAccess = &publicNetworkAccess
-			}
+			publicNetworkAccess = v
 		case networkEndpointTypeField:
-			if v != "" {
-				options.NetworkEndpointType = v
-			}
+			networkEndpointType = v
 		case vnetResourceGroupField:
 			options.VNetResourceGroup = v
 		case vnetNameField:
@@ -151,13 +243,13 @@ func parseMFSCreateParameters(parameters map[string]string, volumeName string, r
 		case vnetLinkNameField:
 			options.VNetLinkName = v
 		case privateDNSZoneResourceGroupField:
-			options.PrivateDNSZoneResourceGroup = v
+			privateDNSZoneResourceGroup = v
 		case tagsField:
 			customTags = v
 		case tagValueDelimiterField:
 			tagValueDelimiter = v
 		case fsGroupChangePolicyField:
-			// Used on the node.
+			fsGroupChangePolicy = v
 		case mountPermissionsField:
 			// Used on the node. Only the value is checked here.
 			if _, err := strconv.ParseUint(v, 8, 32); err != nil {
@@ -170,9 +262,75 @@ func parseMFSCreateParameters(parameters map[string]string, volumeName string, r
 		case pvNameKey:
 			volumeMetadataReplaceMap[pvNameMetadata] = v
 		default:
+			if unsupported, ok := mfsUnsupportedParameters[strings.ToLower(k)]; ok {
+				return nil, status.Errorf(codes.InvalidArgument, "parameter %q is not supported when resourceProvider is %s: %s, %s", k, microsoftFileShares, unsupported.reason, unsupported.fix)
+			}
 			return nil, status.Errorf(codes.InvalidArgument, "invalid parameter %q in storage class", k)
 		}
 	}
+
+	// The values of mediaTier and redundancy are not case sensitive, and neither is networkEndpointType, as in
+	// classic. The other values are compared as they are, as classic does.
+	if !isSupportedMFSMediaTier(mediaTier) {
+		return nil, status.Errorf(codes.InvalidArgument, "mediaTier %q is not supported by %s yet: use %q", mediaTier, microsoftFileShares, armfileshares.MediaTierSSD)
+	}
+	if !isSupportedMFSRedundancy(redundancy) {
+		return nil, status.Errorf(codes.InvalidArgument, "redundancy %q is not supported by %s yet: use %q or %q", redundancy, microsoftFileShares, armfileshares.RedundancyLocal, armfileshares.RedundancyZone)
+	}
+	if !isSupportedMFSRootSquashType(rootSquashType) {
+		return nil, status.Errorf(codes.InvalidArgument, "rootSquashType %q is not supported when resourceProvider is %s: use one of %v", rootSquashType, microsoftFileShares, armfileshares.PossibleShareRootSquashValues())
+	}
+	// The node uses this value, and it rejects an invalid one, so a volume would be created and never mount.
+	if !isSupportedFSGroupChangePolicy(fsGroupChangePolicy) {
+		return nil, status.Errorf(codes.InvalidArgument, "fsGroupChangePolicy(%s) is not supported, supported fsGroupChangePolicy list: %v", fsGroupChangePolicy, supportedFSGroupChangePolicyList)
+	}
+	if !isSupportedMFSPublicNetworkAccess(publicNetworkAccess) {
+		return nil, status.Errorf(codes.InvalidArgument, "publicNetworkAccess %q is not supported when resourceProvider is %s: use %q or %q", publicNetworkAccess, microsoftFileShares, armfileshares.PublicNetworkAccessEnabled, armfileshares.PublicNetworkAccessDisabled)
+	}
+	if !isSupportedNetworkEndpointType(networkEndpointType) {
+		return nil, status.Errorf(codes.InvalidArgument, "networkEndpointType %q is not supported when resourceProvider is %s: use \"serviceEndpoint\" or \"privateEndpoint\"", networkEndpointType, microsoftFileShares)
+	}
+	if protocol != "" && protocol != nfs {
+		return nil, status.Errorf(codes.InvalidArgument, "protocol %q is not supported when resourceProvider is %s: %s supports NFS only, use protocol %q, or remove resourceProvider to create a classic SMB file share", protocol, microsoftFileShares, microsoftFileShares, nfs)
+	}
+	if fsType != "" && fsType != nfs {
+		if isDiskFsType(fsType) {
+			return nil, status.Errorf(codes.InvalidArgument, "fsType %q is not supported when resourceProvider is %s: the driver puts disk file systems in a VHD on an SMB file share, remove fsType, or set it to %q", fsType, microsoftFileShares, nfs)
+		}
+		return nil, status.Errorf(codes.InvalidArgument, "fsType %q is not supported when resourceProvider is %s: %s supports NFS only, remove fsType, or set it to %q", fsType, microsoftFileShares, microsoftFileShares, nfs)
+	}
+
+	// Until private endpoint networking is implemented, a volume with a private endpoint would have no way
+	// to reach its file share, so the request fails before any file share is created. The checks after this
+	// one are written for a driver that supports private endpoints.
+	if strings.EqualFold(networkEndpointType, privateEndpoint) {
+		return nil, status.Errorf(codes.InvalidArgument, "networkEndpointType \"privateEndpoint\" is not supported for %s in this driver version: use \"serviceEndpoint\", or update the driver", microsoftFileShares)
+	}
+	if publicNetworkAccess == string(armfileshares.PublicNetworkAccessDisabled) && !strings.EqualFold(networkEndpointType, privateEndpoint) {
+		return nil, status.Errorf(codes.InvalidArgument, "publicNetworkAccess \"Disabled\" blocks service endpoint access to a %s file share: set networkEndpointType to privateEndpoint, or set publicNetworkAccess to \"Enabled\"", microsoftFileShares)
+	}
+	// Without a private endpoint the parameter has no effect, and the driver does not ignore it, as classic.
+	if privateDNSZoneResourceGroup != "" && !strings.EqualFold(networkEndpointType, privateEndpoint) {
+		return nil, status.Errorf(codes.InvalidArgument, "%s(%s) is only supported with private endpoint", privateDNSZoneResourceGroupField, privateDNSZoneResourceGroup)
+	}
+
+	// The defaults are SSD and Local, so only a value that is not the default changes the options.
+	// The API spelling is used, because the value of the parameter is not case sensitive.
+	if strings.EqualFold(redundancy, string(armfileshares.RedundancyZone)) {
+		options.Redundancy = armfileshares.RedundancyZone
+	}
+	if rootSquashType != "" {
+		options.RootSquash = to.Ptr(armfileshares.ShareRootSquash(rootSquashType))
+	}
+	if publicNetworkAccess != "" {
+		options.PublicNetworkAccess = to.Ptr(armfileshares.PublicNetworkAccess(publicNetworkAccess))
+	}
+	if networkEndpointType != "" {
+		// The value is not case sensitive. Store the driver's lower case spelling, so that a comparison with
+		// serviceEndpoint or privateEndpoint works for any spelling in the StorageClass.
+		options.NetworkEndpointType = strings.ToLower(networkEndpointType)
+	}
+	options.PrivateDNSZoneResourceGroup = privateDNSZoneResourceGroup
 
 	// The default resource group is the cluster's, so a file share in another subscription needs its own.
 	if options.SubscriptionID != "" && !strings.EqualFold(options.SubscriptionID, defaults.SubscriptionID) && resourceGroup == "" {
@@ -192,6 +350,15 @@ func parseMFSCreateParameters(parameters map[string]string, volumeName string, r
 	tags, err := ConvertTagsToMap(customTags, tagValueDelimiter)
 	if err != nil {
 		return nil, status.Errorf(codes.InvalidArgument, "%v", err)
+	}
+	// The driver sets these two tags on every file share it creates. A customer tag must not replace them,
+	// because the ownership tag decides whether a request can take an existing file share.
+	for _, reserved := range []string{consts.CreatedByTag, mfsVolumeNameTag} {
+		for key := range tags {
+			if strings.EqualFold(key, reserved) {
+				return nil, status.Errorf(codes.InvalidArgument, "tag %q in parameter \"tags\" is reserved for the driver when resourceProvider is %s: remove the tag", key, microsoftFileShares)
+			}
+		}
 	}
 	options.Tags = tags
 	options.FolderName = replaceWithMap(folderName, volumeMetadataReplaceMap)
@@ -251,4 +418,25 @@ func getMFSFileShareName(shareName, shareNamePrefix, volumeName, protocol string
 			"file share name %q is not valid for Microsoft.FileShares: a name has 3 to 63 lowercase letters, numbers, and hyphens, starts and ends with a letter or number, and has no two hyphens in a row, set shareName to a valid name, or remove it to use the volume name", name)
 	}
 	return validName, nil
+}
+
+// The isSupportedMFS functions are like isSupportedPublicNetworkAccess and the other classic checks. An empty
+// value is valid, because it means the default.
+
+func isSupportedMFSMediaTier(mediaTier string) bool {
+	return mediaTier == "" || strings.EqualFold(mediaTier, string(armfileshares.MediaTierSSD))
+}
+
+func isSupportedMFSRedundancy(redundancy string) bool {
+	return redundancy == "" ||
+		strings.EqualFold(redundancy, string(armfileshares.RedundancyLocal)) ||
+		strings.EqualFold(redundancy, string(armfileshares.RedundancyZone))
+}
+
+func isSupportedMFSRootSquashType(rootSquashType string) bool {
+	return rootSquashType == "" || slices.Contains(armfileshares.PossibleShareRootSquashValues(), armfileshares.ShareRootSquash(rootSquashType))
+}
+
+func isSupportedMFSPublicNetworkAccess(publicNetworkAccess string) bool {
+	return publicNetworkAccess == "" || slices.Contains(armfileshares.PossiblePublicNetworkAccessValues(), armfileshares.PublicNetworkAccess(publicNetworkAccess))
 }
