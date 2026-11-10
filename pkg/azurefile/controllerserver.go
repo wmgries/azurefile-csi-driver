@@ -342,6 +342,12 @@ func (d *storageResourceProvider) createVolume(ctx context.Context, req *csi.Cre
 			if err != nil {
 				return nil, status.Errorf(codes.InvalidArgument, "invalid %s: %s in storage class", mountWithOAuthTokenField, v)
 			}
+		case resourceProviderField:
+			if v != "" && !strings.EqualFold(v, microsoftStorage) {
+				return nil, status.Errorf(codes.InvalidArgument, "resourceProvider %q is not supported: use %q or %q", v, microsoftStorage, microsoftFileShares)
+			}
+		case mediaTierField, redundancyField:
+			return nil, status.Errorf(codes.InvalidArgument, "parameter %q requires resourceProvider %s: set resourceProvider to %s, or use skuName for a classic file share", k, microsoftFileShares, microsoftFileShares)
 		default:
 			return nil, status.Errorf(codes.InvalidArgument, "invalid parameter %q in storage class", k)
 		}
