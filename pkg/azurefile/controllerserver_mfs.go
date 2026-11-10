@@ -18,11 +18,32 @@ package azurefile
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpsnapshotclient"
 )
+
+// getFileSharesRPClientForSub returns the client for Microsoft.FileShares file shares in a subscription. The write
+// methods of the client wait until the long-running operation ends, or until the context ends.
+func (d *fileSharesResourceProvider) getFileSharesRPClientForSub(subscriptionID string) (filesharesrpclient.Interface, error) {
+	if d.cloud == nil || d.cloud.ComputeClientFactory == nil {
+		return nil, fmt.Errorf("cloud or ComputeClientFactory is nil")
+	}
+	return d.cloud.ComputeClientFactory.GetFileSharesRPClientForSub(subscriptionID)
+}
+
+// getFileSharesRPSnapshotClientForSub returns the client for snapshots of Microsoft.FileShares file shares in a subscription.
+func (d *fileSharesResourceProvider) getFileSharesRPSnapshotClientForSub(subscriptionID string) (filesharesrpsnapshotclient.Interface, error) {
+	if d.cloud == nil || d.cloud.ComputeClientFactory == nil {
+		return nil, fmt.Errorf("cloud or ComputeClientFactory is nil")
+	}
+	return d.cloud.ComputeClientFactory.GetFileSharesRPSnapshotClientForSub(subscriptionID)
+}
 
 // The methods of fileSharesResourceProvider are placeholders until each file share operation is implemented.
 
