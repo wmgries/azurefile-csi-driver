@@ -18,13 +18,36 @@ package azurefile
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpclient"
 )
 
+// getFileSharesRPClientForSub returns the client for file shares of Microsoft.FileShares in a subscription. The write
+// methods of the client wait until the long-running operation ends, or until the context ends. The error is the
+// gRPC error that the caller returns.
+func (d *fileSharesResourceProvider) getFileSharesRPClientForSub(subscriptionID string) (filesharesrpclient.Interface, error) {
+	if d.cloud == nil || d.cloud.ComputeClientFactory == nil {
+		return nil, newMFSClientError("file share", subscriptionID, fmt.Errorf("cloud or ComputeClientFactory is nil"))
+	}
+	client, err := d.cloud.ComputeClientFactory.GetFileSharesRPClientForSub(subscriptionID)
+	if err != nil {
+		return nil, newMFSClientError("file share", subscriptionID, err)
+	}
+	return client, nil
+}
+
 // The methods of fileSharesResourceProvider are placeholders until each file share operation is implemented.
+
+// newMFSClientError returns the error for a client that the driver cannot get. The client factory has no client for
+// the subscription, or the cloud config has no client factory, so the caller cannot fix the request: Internal.
+func newMFSClientError(kind, subscriptionID string, err error) error {
+	return status.Errorf(codes.Internal, "failed to get %s client for subscription %s: %v", kind, subscriptionID, err)
+}
 
 func (d *fileSharesResourceProvider) createVolume(_ context.Context, _ *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "fileSharesResourceProvider.createVolume is not implemented")
