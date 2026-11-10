@@ -1774,6 +1774,29 @@ var _ = ginkgo.Describe("TestCreateVolume", func() {
 			})
 		})
 
+		ginkgo.DescribeTable("Microsoft.FileShares parameters on a classic StorageClass",
+			func(ctx context.Context, parameters map[string]string, expectedMsg string) {
+				req := &csi.CreateVolumeRequest{
+					Name:               "random-vol-name-valid-request",
+					VolumeCapabilities: stdVolCap,
+					CapacityRange:      lessThanPremCapRange,
+					Parameters:         parameters,
+				}
+
+				_, err := d.CreateVolume(ctx, req)
+				gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument, expectedMsg)))
+			},
+			// The invalid protocol fails after the parameter switch accepts the resourceProvider.
+			ginkgo.Entry("Microsoft.Storage in another case", map[string]string{"resourceProvider": "microsoft.storage", protocolField: "test_protocol"},
+				"protocol(test_protocol) is not supported, supported protocol list: [smb nfs]"),
+			ginkgo.Entry("empty resourceProvider", map[string]string{"resourceProvider": "", protocolField: "test_protocol"},
+				"protocol(test_protocol) is not supported, supported protocol list: [smb nfs]"),
+			ginkgo.Entry("mediaTier", map[string]string{"mediaTier": "SSD"},
+				`parameter "mediaTier" requires resourceProvider Microsoft.FileShares: set resourceProvider to Microsoft.FileShares, or use skuName for a classic file share`),
+			ginkgo.Entry("another resourceProvider", map[string]string{"resourceProvider": "Microsoft.Compute"},
+				`resourceProvider "Microsoft.Compute" is not supported: use "Microsoft.Storage" or "Microsoft.FileShares"`),
+		)
+
 		ginkgo.When("invalid mountWithManagedIdentity", func() {
 			ginkgo.It("should fail", func(ctx context.Context) {
 				req := &csi.CreateVolumeRequest{

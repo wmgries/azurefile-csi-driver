@@ -29,6 +29,7 @@ const (
 	resourceProviderField = "resourceprovider"
 
 	microsoftFileShares = "Microsoft.FileShares"
+	microsoftStorage    = "Microsoft.Storage"
 
 	// mfsEnableHint ends the error of a Microsoft.FileShares request while the driver option is off.
 	mfsEnableHint = "use the --enable-microsoft-fileshares driver option to enable it"
@@ -94,6 +95,7 @@ func (d *Driver) getResourceProviderForCreate(req *csi.CreateVolumeRequest) (res
 			if !strings.EqualFold(k, resourceProviderField) {
 				continue
 			}
+			// A value other than Microsoft.FileShares selects the storage provider, whose parameter switch checks the value.
 			if !strings.EqualFold(v, microsoftFileShares) {
 				return &storageResourceProvider{d}, nil
 			}
