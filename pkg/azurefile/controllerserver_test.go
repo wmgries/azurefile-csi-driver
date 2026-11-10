@@ -2229,7 +2229,7 @@ var _ = ginkgo.Describe("TestDeleteVolume", func() {
 			if expectUnsupported {
 				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
 				gomega.Expect(status.Convert(err).Message()).To(gomega.Equal(
-					"volume handle " + volumeID + " has a format that this driver version does not support: update the driver"))
+					"volume handle " + volumeID + " is for Microsoft.FileShares, which is not enabled: use the --enable-microsoft-fileshares driver option to enable it"))
 			} else {
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			}
@@ -2293,7 +2293,7 @@ var _ = ginkgo.DescribeTable("Microsoft.FileShares volume ID in other controller
 		err := call(ctx, NewFakeDriver(), id)
 		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
 		gomega.Expect(status.Convert(err).Message()).To(gomega.Equal(
-			"volume handle " + id + " has a format that this driver version does not support: update the driver"))
+			"volume handle " + id + " is for Microsoft.FileShares, which is not enabled: use the --enable-microsoft-fileshares driver option to enable it"))
 	},
 	ginkgo.Entry("ControllerExpandVolume", func(ctx context.Context, d *Driver, id string) error {
 		_, err := d.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{
@@ -3020,7 +3020,7 @@ var _ = ginkgo.DescribeTable("DeleteSnapshot", func(req *csi.DeleteSnapshotReque
 	}, nil),
 	ginkgo.Entry("Microsoft.FileShares snapshot ID is rejected, not silently deleted", &csi.DeleteSnapshotRequest{
 		SnapshotId: "/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z/fileShareSnapshots/s",
-	}, status.Error(codes.InvalidArgument, "snapshot ID /subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z/fileShareSnapshots/s has a format that this driver version does not support: update the driver"),
+	}, status.Error(codes.InvalidArgument, "snapshot ID /subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z/fileShareSnapshots/s is for Microsoft.FileShares, which is not enabled: use the --enable-microsoft-fileshares driver option to enable it"),
 	),
 )
 

@@ -83,8 +83,8 @@ var (
 	skipMatchingTag = map[string]*string{storage.SkipMatchingTag: ptr.To("")}
 )
 
-// CreateVolume provisions an azure file
-func (d *Driver) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
+// createVolume provisions an azure file
+func (d *storageResourceProvider) createVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
 	if err := d.ValidateControllerServiceRequest(csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME); err != nil {
 		klog.Errorf("invalid create volume req: %v", req)
 		return nil, err
@@ -936,8 +936,8 @@ func (d *Driver) cleanupShareOnFailure(shouldCleanupShare bool, accountName, sha
 	}
 }
 
-// DeleteVolume delete an azure file
-func (d *Driver) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (resp *csi.DeleteVolumeResponse, returnedErr error) {
+// deleteVolume delete an azure file
+func (d *storageResourceProvider) deleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (resp *csi.DeleteVolumeResponse, returnedErr error) {
 	volumeID := req.GetVolumeId()
 	if len(volumeID) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "Volume ID missing in request")
@@ -1021,8 +1021,8 @@ func (d *Driver) ControllerGetVolume(context.Context, *csi.ControllerGetVolumeRe
 	return nil, status.Error(codes.Unimplemented, "")
 }
 
-// ValidateVolumeCapabilities return the capabilities of the volume
-func (d *Driver) ValidateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
+// validateVolumeCapabilities return the capabilities of the volume
+func (d *storageResourceProvider) validateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
 	volumeID := req.GetVolumeId()
 	if len(volumeID) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "Volume ID not provided")
@@ -1099,8 +1099,8 @@ func (d *Driver) ControllerUnpublishVolume(_ context.Context, _ *csi.ControllerU
 	return nil, status.Error(codes.Unimplemented, "")
 }
 
-// CreateSnapshot create a snapshot
-func (d *Driver) CreateSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (resp *csi.CreateSnapshotResponse, returnedErr error) {
+// createSnapshot create a snapshot
+func (d *storageResourceProvider) createSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (resp *csi.CreateSnapshotResponse, returnedErr error) {
 	sourceVolumeID := req.GetSourceVolumeId()
 	snapshotName := req.Name
 	if len(snapshotName) == 0 {
@@ -1279,8 +1279,8 @@ func createShareSnapshot(ctx context.Context, shareClient snapshotShareClient, m
 	return shareClient.CreateSnapshot(ctx, &share.CreateSnapshotOptions{Metadata: metadata})
 }
 
-// DeleteSnapshot delete a snapshot (todo)
-func (d *Driver) DeleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequest) (*csi.DeleteSnapshotResponse, error) {
+// deleteSnapshot delete a snapshot (todo)
+func (d *storageResourceProvider) deleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequest) (*csi.DeleteSnapshotResponse, error) {
 	if len(req.SnapshotId) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "Snapshot ID must be provided")
 	}
@@ -1477,8 +1477,8 @@ func (d *Driver) execAzcopyCopy(srcPath, dstPath string, azcopyCopyOptions, auth
 	return cmd.CombinedOutput()
 }
 
-// ControllerExpandVolume controller expand volume
-func (d *Driver) ControllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
+// controllerExpandVolume controller expand volume
+func (d *storageResourceProvider) controllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
 	volumeID := req.GetVolumeId()
 	if len(volumeID) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "Volume ID missing in request")
@@ -1796,8 +1796,8 @@ func (d *Driver) generateSASToken(ctx context.Context, accountName, accountKey, 
 	return sasToken, nil
 }
 
-// ControllerModifyVolume modifies a volume's mutable parameters (e.g. provisioned IOPS, bandwidth)
-func (d *Driver) ControllerModifyVolume(ctx context.Context, req *csi.ControllerModifyVolumeRequest) (*csi.ControllerModifyVolumeResponse, error) {
+// controllerModifyVolume modifies a volume's mutable parameters (e.g. provisioned IOPS, bandwidth)
+func (d *storageResourceProvider) controllerModifyVolume(ctx context.Context, req *csi.ControllerModifyVolumeRequest) (*csi.ControllerModifyVolumeResponse, error) {
 	volumeID := req.GetVolumeId()
 	if len(volumeID) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "Volume ID missing in request")
