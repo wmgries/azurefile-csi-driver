@@ -1,0 +1,180 @@
+/*
+Copyright 2026 The Kubernetes Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package azurefile
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"testing"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
+	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/policy/retryrepectthrottled"
+)
+
+// newTestARMError returns the error that azcore returns for a failed ARM call, with the ARM error body.
+func newTestARMError(statusCode int, errorCode, message string) error {
+	body := fmt.Sprintf(`{"status":"Failed","error":{"code":%q,"message":%q}}`, errorCode, message)
+	resp := &http.Response{
+		StatusCode: statusCode,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    &http.Request{Method: http.MethodPut, URL: &url.URL{Scheme: "https", Host: "management.azure.com", Path: "/test"}},
+	}
+	return runtime.NewResponseErrorWithErrorCode(resp, errorCode)
+}
+
+func TestToMFSStatusError(t *testing.T) {
+	const resourceID = "/subscriptions/s/resourceGroups/r/providers/Microsoft.FileShares/fileShares/f"
+	tests := []struct {
+		name        string
+		err         error
+		wantCode    codes.Code
+		wantMessage string
+	}{
+		{
+			name:        "file share limit reached",
+			err:         newTestARMError(http.StatusConflict, "-2131750909", "Maximum number of FileShare resources in a subscription has been exceeded. Current count: 5, Limit: 5"),
+			wantCode:    codes.ResourceExhausted,
+			wantMessage: "Maximum number of FileShare resources in a subscription has been exceeded. Current count: 5, Limit: 5. File share " + resourceID + ". Delete file shares that are not used, or use another subscription.",
+		},
+		{
+			// azclient turns a 429 into this error, also on a status poll, and it returns this error without
+			// a request while a Retry-After window is open. It is not a ResponseError.
+			name:        "throttled, in a wrapped error",
+			err:         fmt.Errorf("get failed: %w", retryrepectthrottled.ErrTooManyRequest),
+			wantCode:    codes.Unavailable,
+			wantMessage: "get failed: throttled due to too many requests. File share " + resourceID + ".",
+		},
+		{
+			name:        "resource provider not registered",
+			err:         newTestARMError(http.StatusConflict, "MissingSubscriptionRegistration", "The subscription is not registered to use namespace 'Microsoft.FileShares'."),
+			wantCode:    codes.FailedPrecondition,
+			wantMessage: `The subscription is not registered to use namespace 'Microsoft.FileShares'. File share ` + resourceID + `. Register the resource provider that the message names, for example with "az provider register --namespace Microsoft.FileShares".`,
+		},
+		{
+			name:        "permission denied by status, in a wrapped error",
+			err:         fmt.Errorf("create failed: %w", newTestARMError(http.StatusForbidden, "Forbidden", "The client does not have authorization to perform action.")),
+			wantCode:    codes.PermissionDenied,
+			wantMessage: "The client does not have authorization to perform action. File share " + resourceID + ". Assign a role that includes Microsoft.FileShares/fileShares/* on that scope.",
+		},
+		{
+			name:        "region not available",
+			err:         newTestARMError(http.StatusBadRequest, "LocationNotAvailableForResourceType", "The provided location 'x' is not available for resource type 'Microsoft.FileShares/fileShares'."),
+			wantCode:    codes.InvalidArgument,
+			wantMessage: "The provided location 'x' is not available for resource type 'Microsoft.FileShares/fileShares'. File share " + resourceID + ". Set location to a region where Microsoft.FileShares is available, or remove resourceProvider to create a classic file share.",
+		},
+		{
+			// A failed long-running operation has the HTTP status of the status poll.
+			name:        "decrease not allowed yet, in a long-running operation",
+			err:         newTestARMError(http.StatusOK, "-2134347744", "File Share property ProvisionedOpsPerSec cannot be downgraded at this time. Please, consult with NextAllowedProvisionedIopsDowngradeTime."),
+			wantCode:    codes.FailedPrecondition,
+			wantMessage: "File Share property ProvisionedOpsPerSec cannot be downgraded at this time. Please, consult with NextAllowedProvisionedIopsDowngradeTime. File share " + resourceID + ". Try again after the next allowed time.",
+		},
+		{
+			// The same code is used for other validations, so the code alone is not enough.
+			name:        "precondition failed for another reason",
+			err:         newTestARMError(http.StatusOK, "-2134347744", "Something else failed."),
+			wantCode:    codes.Internal,
+			wantMessage: "Something else failed. File share " + resourceID + ".",
+		},
+		{
+			// A policy denial has the HTTP status 403, so the code decides before the check for a missing permission.
+			name:        "an Azure Policy denial, with the status 403",
+			err:         newTestARMError(http.StatusForbidden, "RequestDisallowedByPolicy", "Resource was disallowed by policy."),
+			wantCode:    codes.FailedPrecondition,
+			wantMessage: "Resource was disallowed by policy. File share " + resourceID + ". " + policyHint,
+		},
+		{
+			name:        "an Azure Policy denial, with the status 404, which is not a missing file share",
+			err:         newTestARMError(http.StatusNotFound, "RequestDisallowedByPolicy", "Resource was disallowed by policy."),
+			wantCode:    codes.FailedPrecondition,
+			wantMessage: "Resource was disallowed by policy. File share " + resourceID + ". " + policyHint,
+		},
+		{
+			name:        "an Azure Policy denial in an operation, with the status of the poll",
+			err:         newTestARMError(http.StatusOK, "RequestDisallowedByPolicy", "Resource was disallowed by policy."),
+			wantCode:    codes.FailedPrecondition,
+			wantMessage: "Resource was disallowed by policy. File share " + resourceID + ". " + policyHint,
+		},
+		{
+			name:        "a resource lock, with the status 409",
+			err:         newTestARMError(http.StatusConflict, "ScopeLocked", "The scope is locked."),
+			wantCode:    codes.FailedPrecondition,
+			wantMessage: "The scope is locked. File share " + resourceID + ". " + lockHint,
+		},
+		{
+			name:        "a resource lock, with the status 404, which is not a missing file share, in a wrapped error",
+			err:         fmt.Errorf("delete failed: %w", newTestARMError(http.StatusNotFound, "ScopeLocked", "The scope is locked.")),
+			wantCode:    codes.FailedPrecondition,
+			wantMessage: "The scope is locked. File share " + resourceID + ". " + lockHint,
+		},
+		{
+			name:        "a throttle of Azure, with the status 429",
+			err:         newTestARMError(http.StatusTooManyRequests, "TooManyRequests", "Too many requests were sent."),
+			wantCode:    codes.Unavailable,
+			wantMessage: "Too many requests were sent. File share " + resourceID + ".",
+		},
+		{
+			name:        "not found",
+			err:         newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found."),
+			wantCode:    codes.NotFound,
+			wantMessage: "The Resource was not found. File share " + resourceID + ".",
+		},
+		{
+			name:        "context deadline, in a wrapped error",
+			err:         fmt.Errorf("wait failed: %w", context.DeadlineExceeded),
+			wantCode:    codes.DeadlineExceeded,
+			wantMessage: "wait failed: context deadline exceeded. File share " + resourceID + ".",
+		},
+		{
+			// The text of a ResponseError has the whole HTTP request and response, so it must not be used.
+			name:        "error with no message",
+			err:         newTestARMError(http.StatusInternalServerError, "Boom", ""),
+			wantCode:    codes.Internal,
+			wantMessage: `ARM returned HTTP status 500 with error code "Boom". File share ` + resourceID + ".",
+		},
+		{
+			name:        "any other error",
+			err:         errors.New("connection reset"),
+			wantCode:    codes.Internal,
+			wantMessage: "connection reset. File share " + resourceID + ".",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := toMFSStatusError(test.err, resourceID)
+			assert.Equal(t, test.wantCode, status.Code(err))
+			assert.Equal(t, test.wantMessage, status.Convert(err).Message())
+		})
+	}
+}
+
+// The hints after an Azure Policy denial and a resource lock. The tests spell them out, so that a change of the text
+// in the driver fails them.
+const (
+	policyHint = "An Azure Policy denied the request: change the request to comply with the policy that the message names, or ask the owner of the policy for an exemption."
+	lockHint   = "A resource lock blocks the change: remove the lock on the scope that the message names, or ask its owner."
+)
