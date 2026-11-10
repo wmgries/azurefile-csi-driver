@@ -18,6 +18,8 @@ limitations under the License.
 package privatezoneclient
 
 import (
+	"context"
+
 	armprivatedns "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/privatedns/armprivatedns"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/utils"
@@ -27,4 +29,6 @@ import (
 type Interface interface {
 	utils.GetFunc[armprivatedns.PrivateZone]
 	utils.CreateOrUpdateFunc[armprivatedns.PrivateZone]
+	// Create creates a private DNS zone, and never updates one that exists. See custom.go.
+	Create(ctx context.Context, resourceGroupName string, privateZoneName string, resource armprivatedns.PrivateZone) (*armprivatedns.PrivateZone, error)
 }

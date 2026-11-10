@@ -58,6 +58,9 @@ github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerregistry/armconta
 # github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v6 v6.6.0
 ## explicit; go 1.23.0
 github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/containerservice/armcontainerservice/v6
+# github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares v0.1.0
+## explicit; go 1.25.0
+github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares
 # github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/keyvault/armkeyvault v1.5.0
 ## explicit; go 1.23.0
 github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/keyvault/armkeyvault
@@ -1602,7 +1605,7 @@ sigs.k8s.io/cloud-provider-azure/pkg/util/string
 sigs.k8s.io/cloud-provider-azure/pkg/util/taints
 sigs.k8s.io/cloud-provider-azure/pkg/util/vm
 sigs.k8s.io/cloud-provider-azure/pkg/version
-# sigs.k8s.io/cloud-provider-azure/pkg/azclient v0.19.0
+# sigs.k8s.io/cloud-provider-azure/pkg/azclient v0.19.0 => ../cloud-provider-azure/pkg/azclient
 ## explicit; go 1.25.0
 sigs.k8s.io/cloud-provider-azure/pkg/azclient
 sigs.k8s.io/cloud-provider-azure/pkg/azclient/accountclient
@@ -1624,6 +1627,10 @@ sigs.k8s.io/cloud-provider-azure/pkg/azclient/fileservicepropertiesclient
 sigs.k8s.io/cloud-provider-azure/pkg/azclient/fileservicepropertiesclient/mock_fileservicepropertiesclient
 sigs.k8s.io/cloud-provider-azure/pkg/azclient/fileshareclient
 sigs.k8s.io/cloud-provider-azure/pkg/azclient/fileshareclient/mock_fileshareclient
+sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpclient
+sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpclient/mock_filesharesrpclient
+sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpsnapshotclient
+sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpsnapshotclient/mock_filesharesrpsnapshotclient
 sigs.k8s.io/cloud-provider-azure/pkg/azclient/identityclient
 sigs.k8s.io/cloud-provider-azure/pkg/azclient/identityclient/mock_identityclient
 sigs.k8s.io/cloud-provider-azure/pkg/azclient/interfaceclient
@@ -1739,3 +1746,4 @@ sigs.k8s.io/yaml
 # k8s.io/kubelet => k8s.io/kubelet v0.32.2
 # k8s.io/legacy-cloud-providers => k8s.io/legacy-cloud-providers v0.35.0
 # k8s.io/sample-apiserver => k8s.io/sample-apiserver v0.35.0
+# sigs.k8s.io/cloud-provider-azure/pkg/azclient => ../cloud-provider-azure/pkg/azclient

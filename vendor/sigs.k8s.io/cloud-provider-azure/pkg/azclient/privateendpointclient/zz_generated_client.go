@@ -90,3 +90,15 @@ func (client *Client) CreateOrUpdate(ctx context.Context, resourceGroupName stri
 	}
 	return nil, nil
 }
+
+const DeleteOperationName = "PrivateEndpointsClient.Delete"
+
+// Delete deletes a PrivateEndpoint by name.
+func (client *Client) Delete(ctx context.Context, resourceGroupName string, privateendpointName string) (err error) {
+	metricsCtx := metrics.BeginARMRequest(client.subscriptionID, resourceGroupName, "PrivateEndpoint", "delete")
+	defer func() { metricsCtx.Observe(ctx, err) }()
+	ctx, endSpan := runtime.StartSpan(ctx, DeleteOperationName, client.tracer, nil)
+	defer endSpan(err)
+	_, err = utils.NewPollerWrapper(client.BeginDelete(ctx, resourceGroupName, privateendpointName, nil)).WaitforPollerResp(ctx)
+	return err
+}

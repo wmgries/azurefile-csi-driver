@@ -18,6 +18,8 @@ limitations under the License.
 package virtualnetworklinkclient
 
 import (
+	"context"
+
 	armprivatedns "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/privatedns/armprivatedns"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/utils"
@@ -29,4 +31,6 @@ type Interface interface {
 	utils.SubResourceCreateOrUpdateFunc[armprivatedns.VirtualNetworkLink]
 	utils.SubResourceDeleteFunc[armprivatedns.VirtualNetworkLink]
 	utils.SubResourceListFunc[armprivatedns.VirtualNetworkLink]
+	// Create creates a virtual network link, and never updates one that exists. See custom.go.
+	Create(ctx context.Context, resourceGroupName string, privateZoneName string, virtualNetworkLinkName string, resource armprivatedns.VirtualNetworkLink) (*armprivatedns.VirtualNetworkLink, error)
 }
