@@ -26,6 +26,9 @@ import (
 )
 
 const (
+	mediaTierField  = "mediatier"
+	redundancyField = "redundancy"
+
 	mfsFileSharesType         = "fileShares"
 	mfsFileShareSnapshotsType = "fileShareSnapshots"
 )
