@@ -158,6 +158,10 @@ type mfsCreateOptions struct {
 	VNetLinkName                string
 	PrivateDNSZoneResourceGroup string
 
+	// AllowedSubnets are the resource IDs of the subnets that can reach the file share. The parser leaves them
+	// empty. The caller sets them after it enables the service endpoint on each subnet.
+	AllowedSubnets []string
+
 	Tags       map[string]string
 	FolderName string
 }
