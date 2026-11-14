@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
@@ -1105,6 +1106,189 @@ var _ = ginkgo.Describe("ControllerExpandVolume for Microsoft.FileShares", func(
 		computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(nil, errors.New("no client"))
 
 		_, err := d.ControllerExpandVolume(ctx, expandRequest(40*gib))
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share client for subscription other-sub: no client")))
+	})
+})
+
+var _ = ginkgo.Describe("ControllerModifyVolume for Microsoft.FileShares", func() {
+	// The handle has another subscription and resource group than the cloud config.
+	const handle = "/subscriptions/other-sub/resourceGroups/other-rg/providers/Microsoft.FileShares/fileShares/pvc-1234"
+	// Most times are far in the future, so that the tests do not depend on the clock. The first time has an offset, and the
+	// errors show it in UTC. The last two times are one hour from now, to test the limit of the window.
+	future1 := time.Date(2099, 1, 2, 5, 4, 5, 0, time.FixedZone("UTC+2", 2*60*60))
+	future2 := time.Date(2099, 1, 3, 4, 5, 6, 0, time.UTC)
+	justPast := time.Now().Add(-time.Hour)
+	soon := time.Now().Add(time.Hour).UTC().Truncate(time.Second)
+	notFound := newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found.")
+	// The errors of live decreases that are too soon. A failed long-running operation has the HTTP status of the status poll.
+	iopsTooSoon := newTestARMError(http.StatusOK, "-2134347744", "File Share property ProvisionedOpsPerSec cannot be downgraded at this time. Please, consult with NextAllowedProvisionedIopsDowngradeTime.")
+	bandwidthTooSoon := newTestARMError(http.StatusOK, "-2134347744", "File Share property ProvisionedThroughputMiBPerSec cannot be downgraded at this time. Please, consult with NextAllowedProvisionedThroughputDowngradeTime.")
+	const (
+		iopsTooSoonMessage      = "File Share property ProvisionedOpsPerSec cannot be downgraded at this time. Please, consult with NextAllowedProvisionedIopsDowngradeTime. File share " + handle + ". "
+		bandwidthTooSoonMessage = "File Share property ProvisionedThroughputMiBPerSec cannot be downgraded at this time. Please, consult with NextAllowedProvisionedThroughputDowngradeTime. File share " + handle + ". "
+		noTime                  = "Try again after the next allowed time."
+	)
+
+	var ctrl *gomock.Controller
+	var d *Driver
+	var computeClientFactory *mock_azclient.MockClientFactory
+	var shareClient *mock_filesharesrpclient.MockInterface
+
+	// expectClient expects one request for the client of the subscription in the handle.
+	expectClient := func() {
+		computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(shareClient, nil)
+	}
+	// valuesUpdate is the whole update that the driver sends. It has only the values that the request sets.
+	valuesUpdate := func(iops, bandwidth *int32) armfileshares.FileShareUpdate {
+		return armfileshares.FileShareUpdate{Properties: &armfileshares.FileShareUpdateProperties{
+			ProvisionedIOPerSec:            iops,
+			ProvisionedThroughputMiBPerSec: bandwidth,
+		}}
+	}
+	shareWith := func(iops, bandwidth *int32, iopsAt, bandwidthAt *time.Time) *armfileshares.FileShare {
+		return &armfileshares.FileShare{Properties: &armfileshares.FileShareProperties{
+			ProvisionedIOPerSec:                       iops,
+			ProvisionedThroughputMiBPerSec:            bandwidth,
+			ProvisionedIOPerSecNextAllowedDowngrade:   iopsAt,
+			ProvisionedThroughputNextAllowedDowngrade: bandwidthAt,
+		}}
+	}
+	modifyRequest := func(volumeID string, params map[string]string) *csi.ControllerModifyVolumeRequest {
+		return &csi.ControllerModifyVolumeRequest{VolumeId: volumeID, MutableParameters: params}
+	}
+
+	ginkgo.BeforeEach(func() {
+		ctrl = gomock.NewController(ginkgo.GinkgoT())
+		shareClient = mock_filesharesrpclient.NewMockInterface(ctrl)
+		computeClientFactory = mock_azclient.NewMockClientFactory(ctrl)
+		d = NewFakeDriver()
+		d.AddControllerServiceCapabilities([]csi.ControllerServiceCapability_RPC_Type{csi.ControllerServiceCapability_RPC_MODIFY_VOLUME})
+		d.enableMicrosoftFileShares = true
+		d.cloud = &storage.AccountRepo{ComputeClientFactory: computeClientFactory}
+		d.cloud.SubscriptionID = "cloud-sub"
+		d.cloud.ResourceGroup = "cloud-rg"
+	})
+	ginkgo.AfterEach(func() {
+		ctrl.Finish()
+	})
+
+	// The mock that the update expects takes the whole body, and the mock has no read, so a call to it fails the test.
+	ginkgo.DescribeTable("sends the values of the request and nothing else, and reads nothing",
+		func(ctx context.Context, params map[string]string, expectedIops, expectedBandwidth *int32) {
+			expectClient()
+			shareClient.EXPECT().Update(gomock.Any(), "other-rg", "pvc-1234", valuesUpdate(expectedIops, expectedBandwidth)).Return(&armfileshares.FileShare{}, nil)
+
+			resp, err := d.ControllerModifyVolume(ctx, modifyRequest(handle, params))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(&csi.ControllerModifyVolumeResponse{}))
+		},
+		ginkgo.Entry("only IOPS", map[string]string{"provisionedIOPS": "5000"}, to.Ptr(int32(5000)), nil),
+		ginkgo.Entry("only bandwidth", map[string]string{"provisionedBandwidth": "200"}, nil, to.Ptr(int32(200))),
+	)
+
+	// The service names one property in its message, and the update fails as a whole. The error has the time at which every
+	// property that the request lowers is allowed to decrease. The update comes before the read of the file share.
+	ginkgo.DescribeTable("returns the time of the next decrease when a decrease is too soon",
+		func(ctx context.Context, params map[string]string, updateErr error, share *armfileshares.FileShare, getErr error, expectedMessage string) {
+			expectClient()
+			gomock.InOrder(
+				shareClient.EXPECT().Update(gomock.Any(), "other-rg", "pvc-1234", gomock.Any()).Return(nil, updateErr),
+				shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, getErr),
+			)
+
+			_, err := d.ControllerModifyVolume(ctx, modifyRequest(handle, params))
+			gomega.Expect(err).To(gomega.Equal(status.Error(codes.FailedPrecondition, expectedMessage)))
+		},
+		ginkgo.Entry("IOPS, with a later time for the throughput that the request does not set",
+			map[string]string{"provisionedIOPS": "3500"}, iopsTooSoon,
+			shareWith(to.Ptr(int32(4500)), to.Ptr(int32(250)), to.Ptr(future1), to.Ptr(future2)), nil,
+			iopsTooSoonMessage+"Try again after 2099-01-02T03:04:05Z."),
+		ginkgo.Entry("both, with the throughput later, and the service names the IOPS",
+			map[string]string{"provisionedIOPS": "3500", "provisionedBandwidth": "150"}, iopsTooSoon,
+			shareWith(to.Ptr(int32(4500)), to.Ptr(int32(250)), to.Ptr(future1), to.Ptr(future2)), nil,
+			iopsTooSoonMessage+"Try again after 2099-01-03T04:05:06Z."),
+		ginkgo.Entry("both, with the IOPS later",
+			map[string]string{"provisionedIOPS": "3500", "provisionedBandwidth": "150"}, iopsTooSoon,
+			shareWith(to.Ptr(int32(4500)), to.Ptr(int32(250)), to.Ptr(future2), to.Ptr(future1)), nil,
+			iopsTooSoonMessage+"Try again after 2099-01-03T04:05:06Z."),
+		// A raise of one value is not blocked, also when its time is later.
+		ginkgo.Entry("an increase of the IOPS and a decrease of the throughput, and only the decrease counts",
+			map[string]string{"provisionedIOPS": "5000", "provisionedBandwidth": "150"}, bandwidthTooSoon,
+			shareWith(to.Ptr(int32(4500)), to.Ptr(int32(250)), to.Ptr(future2), to.Ptr(future1)), nil,
+			bandwidthTooSoonMessage+"Try again after 2099-01-02T03:04:05Z."),
+		// The file share cannot give a time, so the error is the one of the update, as the mapper makes it.
+		ginkgo.Entry("the file share cannot be read",
+			map[string]string{"provisionedIOPS": "3500"}, iopsTooSoon, nil, notFound,
+			iopsTooSoonMessage+noTime),
+		ginkgo.Entry("the file share has no times",
+			map[string]string{"provisionedIOPS": "3500"}, iopsTooSoon,
+			shareWith(to.Ptr(int32(4500)), to.Ptr(int32(250)), nil, nil), nil,
+			iopsTooSoonMessage+noTime),
+		ginkgo.Entry("the time ended one hour ago",
+			map[string]string{"provisionedIOPS": "3500"}, iopsTooSoon,
+			shareWith(to.Ptr(int32(4500)), to.Ptr(int32(250)), to.Ptr(justPast), nil), nil,
+			iopsTooSoonMessage+noTime),
+		ginkgo.Entry("the time ends in one hour",
+			map[string]string{"provisionedIOPS": "3500"}, iopsTooSoon,
+			shareWith(to.Ptr(int32(4500)), to.Ptr(int32(250)), to.Ptr(soon), nil), nil,
+			iopsTooSoonMessage+"Try again after "+soon.Format(time.RFC3339)+"."),
+		ginkgo.Entry("the request does not lower the value",
+			map[string]string{"provisionedIOPS": "4500"}, iopsTooSoon,
+			shareWith(to.Ptr(int32(4500)), to.Ptr(int32(250)), to.Ptr(future1), to.Ptr(future1)), nil,
+			iopsTooSoonMessage+noTime),
+		ginkgo.Entry("a time for a value that the request does not set",
+			map[string]string{"provisionedIOPS": "3500"}, iopsTooSoon,
+			shareWith(to.Ptr(int32(4500)), to.Ptr(int32(250)), nil, to.Ptr(future2)), nil,
+			iopsTooSoonMessage+noTime),
+	)
+
+	// The mock has no read, so a call to it fails the test. The response body of a live test, for IOPS below the minimum.
+	ginkgo.It("returns the mapped error for any other error of the update, and reads nothing", func(ctx context.Context) {
+		expectClient()
+		shareClient.EXPECT().Update(gomock.Any(), "other-rg", "pvc-1234", valuesUpdate(to.Ptr(int32(2000)), nil)).Return(nil,
+			newTestARMError(http.StatusBadRequest, "-2134347775", "Resource property 'ProvisionedOpsPerSec' has invalid value. Details: Minimal value is 3000"))
+
+		_, err := d.ControllerModifyVolume(ctx, modifyRequest(handle, map[string]string{"provisionedIOPS": "2000"}))
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument,
+			"Resource property 'ProvisionedOpsPerSec' has invalid value. Details: Minimal value is 3000. File share "+handle+".")))
+	})
+
+	// The mocks have no expectation, so a call to Azure fails the test. The driver has the capabilities to create, delete and
+	// expand, so the test also shows which capability the driver checks.
+	ginkgo.It("rejects a driver without the modify capability, and calls nothing", func(ctx context.Context) {
+		d.Cap = []*csi.ControllerServiceCapability{
+			{Type: &csi.ControllerServiceCapability_Rpc{Rpc: &csi.ControllerServiceCapability_RPC{Type: csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME}}},
+			{Type: &csi.ControllerServiceCapability_Rpc{Rpc: &csi.ControllerServiceCapability_RPC{Type: csi.ControllerServiceCapability_RPC_EXPAND_VOLUME}}},
+		}
+
+		_, err := d.ControllerModifyVolume(ctx, modifyRequest(handle, map[string]string{"provisionedIOPS": "5000"}))
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument, "MODIFY_VOLUME")))
+	})
+
+	// Classic returns success for a request with no mutable parameters, after it has parsed the handle.
+	ginkgo.It("returns success for a request with no mutable parameters, and calls nothing", func(ctx context.Context) {
+		resp, err := d.ControllerModifyVolume(ctx, modifyRequest(handle, nil))
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(resp).To(gomega.Equal(&csi.ControllerModifyVolumeResponse{}))
+	})
+
+	// The mocks have no expectation, so a call to Azure fails the test.
+	ginkgo.It("returns InvalidArgument for a handle of this provider that is not a file share, and calls nothing", func(ctx context.Context) {
+		_, err := d.ControllerModifyVolume(ctx, modifyRequest(handle+"#suffix", map[string]string{"provisionedIOPS": "5000"}))
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument,
+			"volume handle "+handle+"#suffix has a format that this driver version does not support: update the driver")))
+	})
+
+	// The mocks have no expectation, so a call to Azure fails the test.
+	ginkgo.It("returns the error of the parameters as it is, and calls nothing", func(ctx context.Context) {
+		_, err := d.ControllerModifyVolume(ctx, modifyRequest(handle, map[string]string{"provisionediops": "invalid"}))
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument, "invalid provisionediops: invalid")))
+	})
+
+	ginkgo.It("stops before the file share when there is no client for the subscription", func(ctx context.Context) {
+		computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(nil, errors.New("no client"))
+
+		_, err := d.ControllerModifyVolume(ctx, modifyRequest(handle, map[string]string{"provisionedIOPS": "5000"}))
 		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share client for subscription other-sub: no client")))
 	})
 })

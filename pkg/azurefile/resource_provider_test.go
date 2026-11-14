@@ -93,10 +93,6 @@ var _ = ginkgo.DescribeTable("an MFS request reaches the fileSharesResourceProvi
 		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Unimplemented))
 		gomega.Expect(status.Convert(err).Message()).To(gomega.Equal(expectedMessage))
 	},
-	ginkgo.Entry("ControllerModifyVolume", func(ctx context.Context, d *Driver) error {
-		_, err := d.ControllerModifyVolume(ctx, &csi.ControllerModifyVolumeRequest{VolumeId: mfsTestShareID})
-		return err
-	}, "fileSharesResourceProvider.controllerModifyVolume is not implemented"),
 	ginkgo.Entry("ValidateVolumeCapabilities", func(ctx context.Context, d *Driver) error {
 		_, err := d.ValidateVolumeCapabilities(ctx, &csi.ValidateVolumeCapabilitiesRequest{VolumeId: mfsTestShareID})
 		return err

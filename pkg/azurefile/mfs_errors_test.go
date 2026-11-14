@@ -214,6 +214,27 @@ func TestToMFSStatusError(t *testing.T) {
 	}
 }
 
+func TestIsMFSDowngradeNotAllowed(t *testing.T) {
+	const downgradeMessage = "File Share property ProvisionedOpsPerSec cannot be downgraded at this time. Please, consult with NextAllowedProvisionedIopsDowngradeTime."
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		// A failed long-running operation has the HTTP status of the status poll.
+		{name: "the error of a live decrease that is too soon", err: newTestARMError(http.StatusOK, "-2134347744", downgradeMessage), want: true},
+		{name: "the same error, in a wrapped error", err: fmt.Errorf("update failed: %w", newTestARMError(http.StatusOK, "-2134347744", downgradeMessage)), want: true},
+		{name: "the code that many validations use, with another message", err: newTestARMError(http.StatusOK, "-2134347744", "Something else failed."), want: false},
+		{name: "the message of a decrease with another code", err: newTestARMError(http.StatusConflict, "SomethingElse", downgradeMessage), want: false},
+		{name: "an error that is not an ARM error", err: errors.New(downgradeMessage), want: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, isMFSDowngradeNotAllowed(test.err))
+		})
+	}
+}
+
 // The hints after an Azure Policy denial and a resource lock. The tests spell them out, so that a change of the text
 // in the driver fails them.
 const (
