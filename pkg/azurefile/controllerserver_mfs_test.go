@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
@@ -942,5 +943,168 @@ var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
 		_, err := deleteVolume(ctx, handle)
 		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share client for subscription other-sub: no client")))
 		expectHandleUnlocked()
+	})
+})
+
+var _ = ginkgo.Describe("ControllerExpandVolume for Microsoft.FileShares", func() {
+	// The handle has another subscription and resource group than the cloud config.
+	const (
+		handle = "/subscriptions/other-sub/resourceGroups/other-rg/providers/Microsoft.FileShares/fileShares/pvc-1234"
+		gib    = int64(1024 * 1024 * 1024)
+	)
+	notFound := newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found.")
+
+	var ctrl *gomock.Controller
+	var d *Driver
+	var computeClientFactory *mock_azclient.MockClientFactory
+	var shareClient *mock_filesharesrpclient.MockInterface
+
+	// expectClient expects one request for the client of the subscription in the handle.
+	expectClient := func() {
+		computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(shareClient, nil)
+	}
+	shareOf := func(sizeGiB *int32) *armfileshares.FileShare {
+		return &armfileshares.FileShare{Properties: &armfileshares.FileShareProperties{ProvisionedStorageGiB: sizeGiB}}
+	}
+	// sizeUpdate is the whole update that the driver sends. It has only the size, so that the IOPS and the throughput stay.
+	sizeUpdate := func(sizeGiB int32) armfileshares.FileShareUpdate {
+		return armfileshares.FileShareUpdate{Properties: &armfileshares.FileShareUpdateProperties{ProvisionedStorageGiB: to.Ptr(sizeGiB)}}
+	}
+	// expectRead expects the client and one read of a file share of the given size. It returns the call, for an order.
+	expectRead := func(currentGiB int32) any {
+		expectClient()
+		return shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(shareOf(to.Ptr(currentGiB)), nil)
+	}
+	// expectExpand expects the read of the file share, and then the update to the new size, with the given result.
+	expectExpand := func(currentGiB, newGiB int32, result *armfileshares.FileShare) {
+		read := expectRead(currentGiB)
+		gomock.InOrder(read, shareClient.EXPECT().Update(gomock.Any(), "other-rg", "pvc-1234", sizeUpdate(newGiB)).Return(result, nil))
+	}
+	expandRequest := func(requiredBytes int64) *csi.ControllerExpandVolumeRequest {
+		return &csi.ControllerExpandVolumeRequest{VolumeId: handle, CapacityRange: &csi.CapacityRange{RequiredBytes: requiredBytes}}
+	}
+
+	ginkgo.BeforeEach(func() {
+		ctrl = gomock.NewController(ginkgo.GinkgoT())
+		shareClient = mock_filesharesrpclient.NewMockInterface(ctrl)
+		computeClientFactory = mock_azclient.NewMockClientFactory(ctrl)
+		d = NewFakeDriver()
+		d.enableMicrosoftFileShares = true
+		d.cloud = &storage.AccountRepo{ComputeClientFactory: computeClientFactory}
+		d.cloud.SubscriptionID = "cloud-sub"
+		d.cloud.ResourceGroup = "cloud-rg"
+	})
+	ginkgo.AfterEach(func() {
+		ctrl.Finish()
+	})
+
+	// The response has the size of the file share that the update returns, and not the size of the request.
+	ginkgo.It("reads the file share that the handle names, and then grows it", func(ctx context.Context) {
+		expectExpand(32, 33, shareOf(to.Ptr(int32(40))))
+
+		resp, err := d.ControllerExpandVolume(ctx, expandRequest(32*gib+1))
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(resp).To(gomega.Equal(&csi.ControllerExpandVolumeResponse{CapacityBytes: 40 * gib, NodeExpansionRequired: false}))
+	})
+
+	// The mock that the update expects takes the whole body, so a PATCH with another value or another field fails the test.
+	ginkgo.DescribeTable("sends the size of the request rounded up to a GiB",
+		func(ctx context.Context, requestBytes int64, expectedGiB int32) {
+			expectExpand(32, expectedGiB, nil)
+
+			resp, err := d.ControllerExpandVolume(ctx, expandRequest(requestBytes))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp.CapacityBytes).To(gomega.Equal(int64(expectedGiB) * gib))
+		},
+		ginkgo.Entry("a whole number of GiB", 40*gib, int32(40)),
+		ginkgo.Entry("the largest size that fits an int32", int64(math.MaxInt32)*gib, int32(math.MaxInt32)),
+	)
+
+	// The service accepts a decrease, and carries it out after a waiting time of 24 hours. The mock has no update, so a call fails the test.
+	ginkgo.DescribeTable("sends no update when the file share has the size of the request or more, and returns the size that it has",
+		func(ctx context.Context, requestBytes int64) {
+			expectRead(64)
+
+			resp, err := d.ControllerExpandVolume(ctx, expandRequest(requestBytes))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(&csi.ControllerExpandVolumeResponse{CapacityBytes: 64 * gib}))
+		},
+		ginkgo.Entry("a smaller request", 40*gib),
+		ginkgo.Entry("a request of the same size", 64*gib),
+	)
+
+	// The mock has no update, so a call to it fails the test.
+	ginkgo.It("returns the mapped error when the file share cannot be read, and updates nothing", func(ctx context.Context) {
+		expectClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(nil, notFound)
+
+		_, err := d.ControllerExpandVolume(ctx, expandRequest(40*gib))
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.NotFound, "The Resource was not found. File share "+handle+".")))
+	})
+
+	// The response body of a live test, for a size above the maximum.
+	ginkgo.It("returns the mapped error when the update fails", func(ctx context.Context) {
+		expectClient()
+		gomock.InOrder(
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(shareOf(to.Ptr(int32(32))), nil),
+			shareClient.EXPECT().Update(gomock.Any(), "other-rg", "pvc-1234", sizeUpdate(262145)).Return(nil,
+				newTestARMError(http.StatusBadRequest, "-2134347775", "Resource property 'ProvisionedStorageGiB' has invalid value. Details: Maximum value is 262144")),
+		)
+
+		_, err := d.ControllerExpandVolume(ctx, expandRequest(262145*gib))
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument,
+			"Resource property 'ProvisionedStorageGiB' has invalid value. Details: Maximum value is 262144. File share "+handle+".")))
+	})
+
+	// The mocks have no expectation, so a call to Azure fails the test. Classic checks the size, and then the capability.
+	// The driver has the capability to create and delete, and not the one to expand, so that the test also shows which
+	// capability the driver checks.
+	withoutExpandCapability := func(d *Driver) {
+		d.Cap = []*csi.ControllerServiceCapability{{
+			Type: &csi.ControllerServiceCapability_Rpc{Rpc: &csi.ControllerServiceCapability_RPC{Type: csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME}},
+		}}
+	}
+	ginkgo.DescribeTable("rejects a request that has no usable size, and calls nothing",
+		func(ctx context.Context, modify func(d *Driver, req *csi.ControllerExpandVolumeRequest), expectedMessage string) {
+			req := expandRequest(40 * gib)
+			modify(d, req)
+
+			_, err := d.ControllerExpandVolume(ctx, req)
+			gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument, expectedMessage)))
+		},
+		ginkgo.Entry("no capacity range", func(_ *Driver, req *csi.ControllerExpandVolumeRequest) {
+			req.CapacityRange = nil
+		}, "volume capacity range missing in request"),
+		ginkgo.Entry("no capacity range, for a driver without the expand capability", func(d *Driver, req *csi.ControllerExpandVolumeRequest) {
+			withoutExpandCapability(d)
+			req.CapacityRange = nil
+		}, "volume capacity range missing in request"),
+		ginkgo.Entry("a size that does not fit an int32", func(_ *Driver, req *csi.ControllerExpandVolumeRequest) {
+			req.CapacityRange.RequiredBytes = (int64(math.MaxInt32) + 1) * gib
+		}, "volume size 2147483648 GiB is too large"),
+	)
+
+	// The message has the request, and the text of a request is not stable, so the test checks the start and the handle.
+	ginkgo.It("rejects a driver without the expand capability, and calls nothing", func(ctx context.Context) {
+		withoutExpandCapability(d)
+
+		_, err := d.ControllerExpandVolume(ctx, expandRequest(40*gib))
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
+		gomega.Expect(status.Convert(err).Message()).To(gomega.HavePrefix("invalid expand volume request: "))
+		gomega.Expect(status.Convert(err).Message()).To(gomega.ContainSubstring(handle))
+	})
+
+	// Classic returns an error for a handle that it cannot parse, as here. The mocks have no expectation, so a call to Azure fails the test.
+	ginkgo.It("returns InvalidArgument for a handle of this provider that is not a file share, and calls nothing", func(ctx context.Context) {
+		_, err := d.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{VolumeId: handle + "#suffix", CapacityRange: &csi.CapacityRange{RequiredBytes: 40 * gib}})
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument,
+			"volume handle "+handle+"#suffix has a format that this driver version does not support: update the driver")))
+	})
+
+	ginkgo.It("stops before the file share when there is no client for the subscription", func(ctx context.Context) {
+		computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(nil, errors.New("no client"))
+
+		_, err := d.ControllerExpandVolume(ctx, expandRequest(40*gib))
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share client for subscription other-sub: no client")))
 	})
 })

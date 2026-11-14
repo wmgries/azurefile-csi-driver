@@ -96,6 +96,13 @@ func TestToMFSStatusError(t *testing.T) {
 			wantMessage: "Can be deleted only if there are no private endpoint connections in this file share. File share " + resourceID + ". Delete the private endpoints that connect to this file share. The driver deletes the file share on the next retry.",
 		},
 		{
+			// The response body of a live test, for a size above the maximum.
+			name:        "a property with a value that is not valid",
+			err:         newTestARMError(http.StatusBadRequest, "-2134347775", "Resource property 'ProvisionedStorageGiB' has invalid value. Details: Maximum value is 262144"),
+			wantCode:    codes.InvalidArgument,
+			wantMessage: "Resource property 'ProvisionedStorageGiB' has invalid value. Details: Maximum value is 262144. File share " + resourceID + ".",
+		},
+		{
 			// azclient turns a 429 into this error, also on a status poll, and it returns this error without
 			// a request while a Retry-After window is open. It is not a ResponseError.
 			name:        "throttled, in a wrapped error",

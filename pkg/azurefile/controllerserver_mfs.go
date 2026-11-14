@@ -19,6 +19,7 @@ package azurefile
 import (
 	"context"
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -423,11 +424,80 @@ func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, cli
 	return nil
 }
 
-// The other methods of fileSharesResourceProvider are placeholders until each file share operation is implemented.
+// controllerExpandVolume grows the file share that a volume handle names. The checks come in
+// the order of the classic controllerExpandVolume, and there is no lock, as in classic.
+func (d *fileSharesResourceProvider) controllerExpandVolume(ctx context.Context, req *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
+	volumeID := req.GetVolumeId()
 
-func (d *fileSharesResourceProvider) controllerExpandVolume(_ context.Context, _ *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "fileSharesResourceProvider.controllerExpandVolume is not implemented")
+	capacityBytes := req.GetCapacityRange().GetRequiredBytes()
+	if capacityBytes == 0 {
+		return nil, status.Error(codes.InvalidArgument, "volume capacity range missing in request")
+	}
+	requestGiB := util.RoundUpGiB(capacityBytes)
+	// Differs from classic: a size that does not fit in an int32 returns InvalidArgument. Classic converts the size
+	// with no check, and a size that wraps can look smaller than the file share, so the call succeeds and grows nothing.
+	if requestGiB > math.MaxInt32 {
+		return nil, status.Errorf(codes.InvalidArgument, "volume size %d GiB is too large", requestGiB)
+	}
+	if err := d.ValidateControllerServiceRequest(csi.ControllerServiceCapability_RPC_EXPAND_VOLUME); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid expand volume request: %v", req)
+	}
+
+	id, err := GetMFSFileShareInfo(volumeID)
+	if err != nil {
+		return nil, err
+	}
+
+	mc := csiMetrics.NewCSIMetricContext("controller_expand_volume").WithBasicVolumeInfo(id.ResourceGroup, id.SubscriptionID, d.Name)
+	isOperationSucceeded := false
+	defer func() {
+		mc.WithAdditionalVolumeInfo(VolumeID, volumeID).Observe(isOperationSucceeded)
+	}()
+
+	client, err := d.getFileSharesRPClientForSub(id.SubscriptionID)
+	if err != nil {
+		return nil, err
+	}
+	share, err := client.Get(ctx, id.ResourceGroup, id.Name)
+	if err != nil {
+		return nil, toMFSStatusError(err, id.String())
+	}
+	if share.Properties == nil {
+		return nil, status.Errorf(codes.Internal, "file share %s has no properties", id)
+	}
+
+	// The service accepts a decrease and carries it out 24 hours later, so the driver never sends one. A request
+	// for the current size or less succeeds with no update. Every file share has at least the 32 GiB minimum, so
+	// this also covers a request below the minimum.
+	// Differs from classic: the response has the size of the file share. Classic returns the size of the request.
+	currentGiB := ptr.Deref(share.Properties.ProvisionedStorageGiB, 0)
+	if int64(currentGiB) >= requestGiB {
+		klog.Warningf("file share size(%dGi) is already greater or equal than requested size(%dGi), file share: %s", currentGiB, requestGiB, id)
+		isOperationSucceeded = true
+		klog.V(2).Infof("ControllerExpandVolume(%s) successfully, currentQuota: %d Gi", id, currentGiB)
+		return &csi.ControllerExpandVolumeResponse{CapacityBytes: util.GiBToBytes(int64(currentGiB))}, nil
+	}
+
+	klog.V(2).Infof("begin to expand file share(%s) from %d GiB to %d GiB", id, currentGiB, requestGiB)
+	start := time.Now()
+	// The update has only the size, so that the IOPS and the throughput stay as they are.
+	updated, err := client.Update(ctx, id.ResourceGroup, id.Name, armfileshares.FileShareUpdate{
+		Properties: &armfileshares.FileShareUpdateProperties{ProvisionedStorageGiB: to.Ptr(int32(requestGiB))},
+	})
+	if err != nil {
+		return nil, toMFSStatusError(err, id.String())
+	}
+	newGiB := int32(requestGiB)
+	if updated != nil && updated.Properties != nil {
+		newGiB = ptr.Deref(updated.Properties.ProvisionedStorageGiB, newGiB)
+	}
+
+	isOperationSucceeded = true
+	klog.V(2).Infof("ControllerExpandVolume(%s) successfully in %s, currentQuota: %d Gi", id, time.Since(start).Round(time.Millisecond), newGiB)
+	return &csi.ControllerExpandVolumeResponse{CapacityBytes: util.GiBToBytes(int64(newGiB))}, nil
 }
+
+// The other methods of fileSharesResourceProvider are placeholders until each file share operation is implemented.
 
 func (d *fileSharesResourceProvider) controllerModifyVolume(_ context.Context, _ *csi.ControllerModifyVolumeRequest) (*csi.ControllerModifyVolumeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "fileSharesResourceProvider.controllerModifyVolume is not implemented")
