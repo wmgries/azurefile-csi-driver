@@ -3832,4 +3832,41 @@ var _ = ginkgo.Describe("TestControllerModifyVolume", func() {
 			gomega.Expect(resp).To(gomega.Equal(&csi.ControllerModifyVolumeResponse{}))
 		})
 	})
+	// The cases above accept any update, so they do not show which value reaches which property of the file share.
+	ginkgo.DescribeTable("sends each value to its own property of the file share",
+		func(ctx context.Context, params map[string]string, expectedIops, expectedBandwidth *int32) {
+			mockFileClient := mock_fileshareclient.NewMockInterface(ctrl)
+			iops := int32(3000)
+			bw := int32(125)
+			shareQuota := int32(100)
+			mockFileClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(
+				&armstorage.FileShare{FileShareProperties: &armstorage.FileShareProperties{
+					ShareQuota:                &shareQuota,
+					ProvisionedIops:           &iops,
+					ProvisionedBandwidthMibps: &bw,
+				}}, nil)
+			var updated armstorage.FileShare
+			mockFileClient.EXPECT().Update(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).DoAndReturn(
+				func(_ context.Context, _, _, _ string, share armstorage.FileShare) (*armstorage.FileShare, error) {
+					updated = share
+					return nil, nil
+				})
+			d.cloud.ComputeClientFactory.(*mock_azclient.MockClientFactory).EXPECT().GetFileShareClientForSub(gomock.Any()).Return(mockFileClient, nil)
+
+			_, err := d.ControllerModifyVolume(ctx, &csi.ControllerModifyVolumeRequest{VolumeId: "rg#account#share###", MutableParameters: params})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(updated.FileShareProperties.ProvisionedIops).To(gomega.Equal(expectedIops))
+			gomega.Expect(updated.FileShareProperties.ProvisionedBandwidthMibps).To(gomega.Equal(expectedBandwidth))
+		},
+		ginkgo.Entry("only IOPS, and the throughput stays", map[string]string{"provisionediops": "8000"}, to.Ptr(int32(8000)), to.Ptr(int32(125))),
+		ginkgo.Entry("only bandwidth, and the IOPS stay", map[string]string{"provisionedbandwidth": "500"}, to.Ptr(int32(3000)), to.Ptr(int32(500))),
+	)
+
+	// The mocks have no expectation, so a call to Azure fails the test. The existing cases check a part of the message.
+	ginkgo.It("returns the error of the parameters as it is, and calls nothing", func(ctx context.Context) {
+		req := &csi.ControllerModifyVolumeRequest{VolumeId: "rg#account#share###", MutableParameters: map[string]string{"provisionediops": "invalid"}}
+
+		_, err := d.ControllerModifyVolume(ctx, req)
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument, "invalid provisionediops: invalid")))
+	})
 })
