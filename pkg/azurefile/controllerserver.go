@@ -1834,28 +1834,9 @@ func (d *storageResourceProvider) controllerModifyVolume(ctx context.Context, re
 		return &csi.ControllerModifyVolumeResponse{}, nil
 	}
 
-	var provisionedIops, provisionedBandwidthMibps *int32
-	for k, v := range mutableParams {
-		switch strings.ToLower(k) {
-		case provisionedIopsField:
-			value, parseErr := strconv.ParseInt(v, 10, 32)
-			if parseErr != nil || value < 0 {
-				return nil, status.Errorf(codes.InvalidArgument, "invalid %s: %s", provisionedIopsField, v)
-			}
-			provisionedIops = to.Ptr(int32(value))
-		case provisionedBandwidthField:
-			value, parseErr := strconv.ParseInt(v, 10, 32)
-			if parseErr != nil || value < 0 {
-				return nil, status.Errorf(codes.InvalidArgument, "invalid %s: %s", provisionedBandwidthField, v)
-			}
-			provisionedBandwidthMibps = to.Ptr(int32(value))
-		default:
-			return nil, status.Errorf(codes.InvalidArgument, "unsupported mutable parameter: %s", k)
-		}
-	}
-
-	if provisionedIops == nil && provisionedBandwidthMibps == nil {
-		return nil, status.Error(codes.InvalidArgument, "at least one of provisionedIOPS or provisionedBandwidth must be specified")
+	provisionedIops, provisionedBandwidthMibps, err := parseModifyVolumeParameters(mutableParams)
+	if err != nil {
+		return nil, err
 	}
 
 	mc := csiMetrics.NewCSIMetricContext("controller_modify_volume").WithBasicVolumeInfo(resourceGroupName, subsID, d.Name)
@@ -1888,6 +1869,35 @@ func (d *storageResourceProvider) controllerModifyVolume(ctx context.Context, re
 	isOperationSucceeded = true
 	klog.V(2).Infof("ControllerModifyVolume(%s) succeeded", volumeID)
 	return &csi.ControllerModifyVolumeResponse{}, nil
+}
+
+// parseModifyVolumeParameters parses the mutable parameters of a ControllerModifyVolume request. The names are not
+// case sensitive, and only provisionedIOPS and provisionedBandwidth are supported. A value that is not set is nil.
+// ControllerModifyVolume returns success for a request with no mutable parameters, and does not call this function for it.
+func parseModifyVolumeParameters(params map[string]string) (provisionedIops, provisionedBandwidthMibps *int32, err error) {
+	for k, v := range params {
+		switch strings.ToLower(k) {
+		case provisionedIopsField:
+			value, parseErr := strconv.ParseInt(v, 10, 32)
+			if parseErr != nil || value < 0 {
+				return nil, nil, status.Errorf(codes.InvalidArgument, "invalid %s: %s", provisionedIopsField, v)
+			}
+			provisionedIops = to.Ptr(int32(value))
+		case provisionedBandwidthField:
+			value, parseErr := strconv.ParseInt(v, 10, 32)
+			if parseErr != nil || value < 0 {
+				return nil, nil, status.Errorf(codes.InvalidArgument, "invalid %s: %s", provisionedBandwidthField, v)
+			}
+			provisionedBandwidthMibps = to.Ptr(int32(value))
+		default:
+			return nil, nil, status.Errorf(codes.InvalidArgument, "unsupported mutable parameter: %s", k)
+		}
+	}
+
+	if provisionedIops == nil && provisionedBandwidthMibps == nil {
+		return nil, nil, status.Error(codes.InvalidArgument, "at least one of provisionedIOPS or provisionedBandwidth must be specified")
+	}
+	return provisionedIops, provisionedBandwidthMibps, nil
 }
 
 // serializeTags returns a deterministic JSON string for a tags map.
