@@ -40,6 +40,7 @@ const (
 	// The Microsoft.FileShares service writes its own error codes as signed decimal strings of the
 	// 32-bit value, for example 0x80F01003 as "-2131750909".
 	mfsCodeFileShareLimitReached = "-2131750909" // 0x80F01003, too many file shares in the subscription
+	mfsCodeDeletionDependency    = "-2131750906" // 0x80F01006, the file share still has private endpoint connections
 	mfsCodePreconditionFailed    = "-2134347744" // 0x80C87020, a generic code that many validations use
 
 	// The message of the precondition error for a decrease that is not allowed yet.
@@ -75,6 +76,9 @@ func toMFSStatusError(err error, resourceID string) error {
 	case respErr.ErrorCode == mfsCodeFileShareLimitReached:
 		return newMFSStatusError(codes.ResourceExhausted, message, resourceID,
 			"Delete file shares that are not used, or use another subscription.")
+	case respErr.ErrorCode == mfsCodeDeletionDependency:
+		return newMFSStatusError(codes.FailedPrecondition, message, resourceID,
+			"Delete the private endpoints that connect to this file share. The driver deletes the file share on the next retry.")
 	case respErr.ErrorCode == armCodeMissingSubscriptionRegistration:
 		return newMFSStatusError(codes.FailedPrecondition, message, resourceID,
 			`Register the resource provider that the message names, for example with "az provider register --namespace Microsoft.FileShares".`)
@@ -120,4 +124,10 @@ func getMFSErrorMessage(respErr *azcore.ResponseError) string {
 		}
 	}
 	return fmt.Sprintf("ARM returned HTTP status %d with error code %q", respErr.StatusCode, respErr.ErrorCode)
+}
+
+// isMFSNotFound returns true for the ARM error of a resource that does not exist.
+func isMFSNotFound(err error) bool {
+	var respErr *azcore.ResponseError
+	return errors.As(err, &respErr) && respErr != nil && respErr.StatusCode == http.StatusNotFound
 }

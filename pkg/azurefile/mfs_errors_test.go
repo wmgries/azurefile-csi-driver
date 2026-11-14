@@ -61,6 +61,13 @@ func TestToMFSStatusError(t *testing.T) {
 			wantMessage: "Maximum number of FileShare resources in a subscription has been exceeded. Current count: 5, Limit: 5. File share " + resourceID + ". Delete file shares that are not used, or use another subscription.",
 		},
 		{
+			// The response body of a live test, for a file share with a private endpoint connection.
+			name:        "file share still has private endpoint connections",
+			err:         newTestARMError(http.StatusConflict, "-2131750906", "Can be deleted only if there are no private endpoint connections in this file share."),
+			wantCode:    codes.FailedPrecondition,
+			wantMessage: "Can be deleted only if there are no private endpoint connections in this file share. File share " + resourceID + ". Delete the private endpoints that connect to this file share. The driver deletes the file share on the next retry.",
+		},
+		{
 			// azclient turns a 429 into this error, also on a status poll, and it returns this error without
 			// a request while a Retry-After window is open. It is not a ResponseError.
 			name:        "throttled, in a wrapped error",

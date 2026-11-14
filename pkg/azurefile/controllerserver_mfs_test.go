@@ -215,6 +215,17 @@ var _ = ginkgo.Describe("ensureMFSFileShare", func() {
 		ginkgo.Entry("the throttling error of the client", fmt.Errorf("get failed: %w", retryrepectthrottled.ErrTooManyRequest), codes.Unavailable),
 	)
 
+	// The client can wrap the error of a call, and a wrapped not found must still count as not found.
+	ginkgo.It("creates the file share when the GET fails with a wrapped not found", func() {
+		created := existing(nil)
+		client.EXPECT().Get(gomock.Any(), "rg", "share").Return(nil, fmt.Errorf("get failed: %w", notFound))
+		client.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "share", gomock.Any()).Return(created, nil)
+
+		share, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(share).To(gomega.BeIdenticalTo(created))
+	})
+
 	ginkgo.It("returns the mapped error when the create fails", func() {
 		client.EXPECT().Get(gomock.Any(), "rg", "share").Return(nil, notFound)
 		client.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "share", gomock.Any()).
@@ -626,4 +637,174 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			d.Cap = []*csi.ControllerServiceCapability{}
 		}, status.Errorf(codes.InvalidArgument, "CREATE_DELETE_VOLUME")),
 	)
+})
+
+var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
+	// The handle has another subscription and resource group than the cloud config.
+	const handle = "/subscriptions/other-sub/resourceGroups/other-rg/providers/Microsoft.FileShares/fileShares/pvc-1234"
+	notFound := newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found.")
+	notOwned := status.Error(codes.FailedPrecondition, "file share "+handle+" was not created by the driver for a PersistentVolume, so the driver does not delete it: set the reclaim policy of the PersistentVolume to Retain, or delete the file share")
+	ownershipTags := func() map[string]*string {
+		return map[string]*string{"team": to.Ptr("storage"), consts.CreatedByTag: to.Ptr("azure"), mfsVolumeNameTag: to.Ptr("pvc-1234")}
+	}
+
+	var ctrl *gomock.Controller
+	var d *Driver
+	var computeClientFactory *mock_azclient.MockClientFactory
+	var shareClient *mock_filesharesrpclient.MockInterface
+
+	// expectClient expects one request for the client of the subscription in the handle.
+	expectClient := func() {
+		computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(shareClient, nil)
+	}
+	// expectHandleUnlocked fails when a call left the lock of the volume ID held, because a retry would then get Aborted.
+	expectHandleUnlocked := func() {
+		gomega.Expect(d.volumeLocks.TryAcquire(handle)).To(gomega.BeTrue())
+		d.volumeLocks.Release(handle)
+	}
+	deleteVolume := func(ctx context.Context, volumeID string) (*csi.DeleteVolumeResponse, error) {
+		return d.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: volumeID})
+	}
+
+	ginkgo.BeforeEach(func() {
+		ctrl = gomock.NewController(ginkgo.GinkgoT())
+		shareClient = mock_filesharesrpclient.NewMockInterface(ctrl)
+		computeClientFactory = mock_azclient.NewMockClientFactory(ctrl)
+		d = NewFakeDriver()
+		d.enableMicrosoftFileShares = true
+		d.cloud = &storage.AccountRepo{ComputeClientFactory: computeClientFactory}
+		d.cloud.SubscriptionID = "cloud-sub"
+		d.cloud.ResourceGroup = "cloud-rg"
+	})
+	ginkgo.AfterEach(func() {
+		ctrl.Finish()
+	})
+
+	ginkgo.It("reads the file share that the handle names, and then deletes it", func(ctx context.Context) {
+		expectClient()
+		gomock.InOrder(
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(&armfileshares.FileShare{Tags: ownershipTags()}, nil),
+			shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(nil),
+		)
+
+		resp, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(resp).To(gomega.Equal(&csi.DeleteVolumeResponse{}))
+		expectHandleUnlocked()
+	})
+
+	// The handle has no volume name, so the value of the tag cannot be checked.
+	ginkgo.DescribeTable("deletes a file share that has the ownership tag, with any value",
+		func(ctx context.Context, tags map[string]*string) {
+			expectClient()
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(&armfileshares.FileShare{Tags: tags}, nil)
+			shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(nil)
+
+			_, err := deleteVolume(ctx, handle)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			expectHandleUnlocked()
+		},
+		ginkgo.Entry("the tag name in another case", map[string]*string{"K8S-Azure-CSI-Volume-Name": to.Ptr("pvc-1234")}),
+		ginkgo.Entry("the tag of another volume", map[string]*string{mfsVolumeNameTag: to.Ptr("pvc-other")}),
+		ginkgo.Entry("an empty value", map[string]*string{mfsVolumeNameTag: to.Ptr("")}),
+	)
+
+	// The mock has no Delete expectation, so a call to it fails the test.
+	ginkgo.DescribeTable("does not delete a file share that has no ownership tag",
+		func(ctx context.Context, tags map[string]*string) {
+			expectClient()
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(&armfileshares.FileShare{Tags: tags}, nil)
+
+			_, err := deleteVolume(ctx, handle)
+			gomega.Expect(err).To(gomega.Equal(notOwned))
+			expectHandleUnlocked()
+		},
+		ginkgo.Entry("no tags", nil),
+		ginkgo.Entry("only the tag that the driver sets on every file share", map[string]*string{consts.CreatedByTag: to.Ptr("azure")}),
+		ginkgo.Entry("a tag name that starts with the name of the ownership tag", map[string]*string{mfsVolumeNameTag + "-2": to.Ptr("pvc-1234")}),
+	)
+
+	ginkgo.It("returns success when the file share does not exist, and calls no delete", func(ctx context.Context) {
+		expectClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(nil, notFound)
+
+		resp, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(resp).To(gomega.Equal(&csi.DeleteVolumeResponse{}))
+		expectHandleUnlocked()
+	})
+
+	// ARM returns 404 for a DELETE only when the resource group is gone. The service returns 204 for a file share that is gone.
+	ginkgo.It("returns success when the resource group is gone before the delete", func(ctx context.Context) {
+		expectClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(&armfileshares.FileShare{Tags: ownershipTags()}, nil)
+		shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(
+			newTestARMError(http.StatusNotFound, "ResourceGroupNotFound", "Resource group 'other-rg' could not be found."))
+
+		resp, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(resp).To(gomega.Equal(&csi.DeleteVolumeResponse{}))
+		expectHandleUnlocked()
+	})
+
+	// The mock has no Delete expectation, so a call to it fails the test. The message is the ARM message, the file
+	// share ID, and the hint of the code.
+	ginkgo.It("returns the mapped error when the file share cannot be read, and deletes nothing", func(ctx context.Context) {
+		expectClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(nil, newTestARMError(http.StatusForbidden, "AuthorizationFailed", "The client does not have authorization."))
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.PermissionDenied,
+			"The client does not have authorization. File share "+handle+". Assign a role that includes Microsoft.FileShares/fileShares/* on that scope.")))
+		expectHandleUnlocked()
+	})
+
+	ginkgo.It("returns the mapped error when the delete fails", func(ctx context.Context) {
+		expectClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(&armfileshares.FileShare{Tags: ownershipTags()}, nil)
+		shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(
+			newTestARMError(http.StatusConflict, "-2131750906", "Can be deleted only if there are no private endpoint connections in this file share."))
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.FailedPrecondition, "Can be deleted only if there are no private endpoint connections in this file share. File share "+
+			handle+". Delete the private endpoints that connect to this file share. The driver deletes the file share on the next retry.")))
+		expectHandleUnlocked()
+	})
+
+	// Classic returns success for a handle that it cannot parse. Success here would make Kubernetes forget a volume
+	// and leave the file share in Azure. The mocks have no expectation, so a call to Azure fails the test.
+	ginkgo.It("returns InvalidArgument for a handle of this provider that is not a file share, and calls nothing", func(ctx context.Context) {
+		_, err := deleteVolume(ctx, handle+"#suffix")
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument,
+			"volume handle "+handle+"#suffix has a format that this driver version does not support: update the driver")))
+		gomega.Expect(d.volumeLocks.TryAcquire(handle + "#suffix")).To(gomega.BeTrue())
+		d.volumeLocks.Release(handle + "#suffix")
+	})
+
+	ginkgo.It("returns Aborted while another call deletes the same volume, and leaves its lock held", func(ctx context.Context) {
+		gomega.Expect(d.volumeLocks.TryAcquire(handle)).To(gomega.BeTrue())
+		defer d.volumeLocks.Release(handle)
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).To(gomega.Equal(status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, handle)))
+		// The call must not release the lock of the other call.
+		gomega.Expect(d.volumeLocks.TryAcquire(handle)).To(gomega.BeFalse())
+	})
+
+	ginkgo.It("rejects a driver without the create and delete capability, and calls nothing", func(ctx context.Context) {
+		d.Cap = []*csi.ControllerServiceCapability{}
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
+		gomega.Expect(status.Convert(err).Message()).To(gomega.ContainSubstring("invalid delete volume request"))
+		expectHandleUnlocked()
+	})
+
+	ginkgo.It("stops before the file share when there is no client for the subscription", func(ctx context.Context) {
+		computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(nil, errors.New("no client"))
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share client for subscription other-sub: no client")))
+		expectHandleUnlocked()
+	})
 })
