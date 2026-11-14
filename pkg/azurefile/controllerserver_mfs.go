@@ -467,11 +467,110 @@ func (d *fileSharesResourceProvider) controllerExpandVolume(ctx context.Context,
 	return &csi.ControllerExpandVolumeResponse{CapacityBytes: util.GiBToBytes(int64(newGiB))}, nil
 }
 
-// The other methods of fileSharesResourceProvider are placeholders until each file share operation is implemented.
+// controllerModifyVolume changes the IOPS and the throughput of the Microsoft.FileShares file share that a volume handle names.
+// It uses the classic parameter parser, so the parameter rules and messages are the same for both providers.
+func (d *fileSharesResourceProvider) controllerModifyVolume(ctx context.Context, req *csi.ControllerModifyVolumeRequest) (*csi.ControllerModifyVolumeResponse, error) {
+	volumeID := req.GetVolumeId()
+	if err := d.ValidateControllerServiceRequest(csi.ControllerServiceCapability_RPC_MODIFY_VOLUME); err != nil {
+		return nil, err
+	}
 
-func (d *fileSharesResourceProvider) controllerModifyVolume(_ context.Context, _ *csi.ControllerModifyVolumeRequest) (*csi.ControllerModifyVolumeResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "fileSharesResourceProvider.controllerModifyVolume is not implemented")
+	id, err := GetMFSFileShareInfo(volumeID)
+	if err != nil {
+		return nil, err
+	}
+
+	mutableParams := req.GetMutableParameters()
+	if len(mutableParams) == 0 {
+		klog.V(2).Infof("ControllerModifyVolume(%s) succeeded with no mutable parameters", volumeID)
+		return &csi.ControllerModifyVolumeResponse{}, nil
+	}
+
+	provisionedIops, provisionedBandwidthMibps, err := parseModifyVolumeParameters(mutableParams)
+	if err != nil {
+		return nil, err
+	}
+
+	mc := csiMetrics.NewCSIMetricContext("controller_modify_volume").WithBasicVolumeInfo(id.ResourceGroup, id.SubscriptionID, d.Name)
+	isOperationSucceeded := false
+	defer func() {
+		mc.WithAdditionalVolumeInfo(VolumeID, volumeID).Observe(isOperationSucceeded)
+	}()
+
+	client, err := d.getFileSharesRPClientForSub(id.SubscriptionID)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to get file share client for subscription %s: %v", id.SubscriptionID, err)
+	}
+
+	klog.V(2).Infof("ControllerModifyVolume: volumeID(%s) provisionedIOPS(%s) provisionedBandwidth(%s)",
+		volumeID, optionalInt32String(provisionedIops), optionalInt32String(provisionedBandwidthMibps))
+	start := time.Now()
+	// The update has only the values that the request sets. A value that the request does not set is not sent, so the
+	// service keeps the other value and the size.
+	// Differs from classic: classic reads the whole file share and writes all of it back.
+	if _, err = client.Update(ctx, id.ResourceGroup, id.Name, armfileshares.FileShareUpdate{
+		Properties: &armfileshares.FileShareUpdateProperties{
+			ProvisionedIOPerSec:            provisionedIops,
+			ProvisionedThroughputMiBPerSec: provisionedBandwidthMibps,
+		},
+	}); err != nil {
+		if isMFSDowngradeNotAllowed(err) {
+			return nil, toMFSDowngradeError(ctx, client, *id, err, provisionedIops, provisionedBandwidthMibps)
+		}
+		return nil, toMFSStatusError(err, id.String())
+	}
+
+	isOperationSucceeded = true
+	klog.V(2).Infof("ControllerModifyVolume(%s) succeeded in %s", volumeID, time.Since(start).Round(time.Millisecond))
+	return &csi.ControllerModifyVolumeResponse{}, nil
 }
+
+// toMFSDowngradeError returns the error for a decrease that is too soon, with the time at which the decrease is
+// allowed. It reads the file share for the time. The update fails as a whole, and the service names only one
+// property, so the time is the latest one of the properties that the request lowers. When the file share gives
+// no usable time, the error is the one of toMFSStatusError, with no time.
+func toMFSDowngradeError(ctx context.Context, client filesharesrpclient.Interface, id MFSVolumeID, updateErr error, provisionedIops, provisionedBandwidthMibps *int32) error {
+	plainErr := toMFSStatusError(updateErr, id.String())
+	share, err := client.Get(ctx, id.ResourceGroup, id.Name)
+	if err != nil || share == nil || share.Properties == nil {
+		klog.Warningf("file share(%s) cannot be read to get the time of the next decrease: %v", id, err)
+		return plainErr
+	}
+
+	now := time.Now()
+	var latest time.Time
+	for _, property := range []struct {
+		requested, current *int32
+		allowedAt          *time.Time
+	}{
+		{provisionedIops, share.Properties.ProvisionedIOPerSec, share.Properties.ProvisionedIOPerSecNextAllowedDowngrade},
+		{provisionedBandwidthMibps, share.Properties.ProvisionedThroughputMiBPerSec, share.Properties.ProvisionedThroughputNextAllowedDowngrade},
+	} {
+		// A property is blocked if the request sets it, its next allowed time is in the future, and the request
+		// lowers it. A current value that the file share does not report counts as lowered.
+		if property.requested == nil || property.allowedAt == nil || !property.allowedAt.After(now) ||
+			(property.current != nil && *property.requested >= *property.current) {
+			continue
+		}
+		if property.allowedAt.After(latest) {
+			latest = *property.allowedAt
+		}
+	}
+	if latest.IsZero() {
+		return plainErr
+	}
+	return newMFSDowngradeNotAllowedError(updateErr, id.String(), latest)
+}
+
+// optionalInt32String returns the value, or "unset" for a value that is not set. The logs use it to show the value.
+func optionalInt32String(value *int32) string {
+	if value == nil {
+		return "unset"
+	}
+	return strconv.Itoa(int(*value))
+}
+
+// The other methods of fileSharesResourceProvider are placeholders until each file share operation is implemented.
 
 func (d *fileSharesResourceProvider) validateVolumeCapabilities(_ context.Context, _ *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "fileSharesResourceProvider.validateVolumeCapabilities is not implemented")

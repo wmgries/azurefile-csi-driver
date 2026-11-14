@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
@@ -91,7 +92,7 @@ func toMFSStatusError(err error, resourceID string) error {
 	case respErr.ErrorCode == armCodeLocationNotAvailable:
 		return newMFSStatusError(codes.InvalidArgument, message, resourceID,
 			"Set location to a region where Microsoft.FileShares is available, or remove resourceProvider to create a classic file share.")
-	case respErr.ErrorCode == mfsCodePreconditionFailed && strings.Contains(message, mfsDowngradeNotAllowedMessage):
+	case isMFSDowngradeNotAllowed(err):
 		return newMFSStatusError(codes.FailedPrecondition, message, resourceID, "Try again after the next allowed time.")
 	case respErr.StatusCode == http.StatusTooManyRequests:
 		return newMFSStatusError(codes.Unavailable, message, resourceID, "")
@@ -109,6 +110,26 @@ func newMFSStatusError(code codes.Code, message, resourceID, hint string) error 
 		text += " " + hint
 	}
 	return status.Error(code, text)
+}
+
+// isMFSDowngradeNotAllowed returns true for the error of a decrease of the IOPS, the throughput, or the size that is
+// too soon after the last change. The error code is generic, so the message decides too.
+func isMFSDowngradeNotAllowed(err error) bool {
+	var respErr *azcore.ResponseError
+	if !errors.As(err, &respErr) || respErr == nil {
+		return false
+	}
+	return respErr.ErrorCode == mfsCodePreconditionFailed && strings.Contains(getMFSErrorMessage(respErr), mfsDowngradeNotAllowedMessage)
+}
+
+// newMFSDowngradeNotAllowedError returns the error of a decrease that is too soon, with the time at which the decrease is
+// allowed. The error must be one that isMFSDowngradeNotAllowed accepts.
+func newMFSDowngradeNotAllowedError(err error, resourceID string, allowedAt time.Time) error {
+	var respErr *azcore.ResponseError
+	if !errors.As(err, &respErr) || respErr == nil {
+		return toMFSStatusError(err, resourceID)
+	}
+	return newMFSStatusError(codes.FailedPrecondition, getMFSErrorMessage(respErr), resourceID, "Try again after "+allowedAt.UTC().Format(time.RFC3339)+".")
 }
 
 // getMFSErrorMessage returns error.message from the ARM error body. The full text of a ResponseError
