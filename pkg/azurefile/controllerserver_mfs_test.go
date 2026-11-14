@@ -1155,3 +1155,131 @@ var _ = ginkgo.Describe("ControllerModifyVolume for Microsoft.FileShares", func(
 		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share client for subscription other-sub: no client")))
 	})
 })
+
+var _ = ginkgo.Describe("ValidateVolumeCapabilities for Microsoft.FileShares", func() {
+	// The handle has another subscription and resource group than the cloud config.
+	const handle = "/subscriptions/other-sub/resourceGroups/other-rg/providers/Microsoft.FileShares/fileShares/pvc-1234"
+	const missingCapabilities = "Volume capabilities not provided"
+	notFound := newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found.")
+	// The mount fields are set, so that a response that builds new capabilities and drops them fails the test.
+	mountCap := func(mode csi.VolumeCapability_AccessMode_Mode) *csi.VolumeCapability {
+		return &csi.VolumeCapability{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{FsType: "nfs", MountFlags: []string{"nconnect=4"}}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: mode},
+		}
+	}
+	blockCap := &csi.VolumeCapability{
+		AccessType: &csi.VolumeCapability_Block{Block: &csi.VolumeCapability_BlockVolume{}},
+		AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER},
+	}
+	// Each call makes new capabilities, so that a request and an expected response do not share them.
+	supportedCaps := func() []*csi.VolumeCapability {
+		return []*csi.VolumeCapability{
+			mountCap(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER),
+			mountCap(csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER),
+		}
+	}
+
+	var ctrl *gomock.Controller
+	var d *Driver
+	var computeClientFactory *mock_azclient.MockClientFactory
+	var shareClient *mock_filesharesrpclient.MockInterface
+
+	// expectClient expects one request for the client of the subscription in the handle.
+	expectClient := func() {
+		computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(shareClient, nil)
+	}
+	// expectRead expects the one read of the file share that the handle names.
+	expectRead := func(share *armfileshares.FileShare, err error) {
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, err)
+	}
+	// validateRequest fills the fields that MFS does not use, so that a use of one of them fails the test. Classic uses the volume context and the secrets to find the account.
+	validateRequest := func(volumeID string, caps []*csi.VolumeCapability) *csi.ValidateVolumeCapabilitiesRequest {
+		return &csi.ValidateVolumeCapabilitiesRequest{
+			VolumeId:           volumeID,
+			VolumeCapabilities: caps,
+			VolumeContext:      map[string]string{"shareName": "other"},
+			Parameters:         map[string]string{"skuName": "Premium_LRS"},
+			MutableParameters:  map[string]string{"provisionedIOPS": "5000"},
+			Secrets:            map[string]string{"azurestorageaccountname": "other"},
+		}
+	}
+
+	ginkgo.BeforeEach(func() {
+		ctrl = gomock.NewController(ginkgo.GinkgoT())
+		shareClient = mock_filesharesrpclient.NewMockInterface(ctrl)
+		computeClientFactory = mock_azclient.NewMockClientFactory(ctrl)
+		d = NewFakeDriver()
+		d.enableMicrosoftFileShares = true
+		d.cloud = &storage.AccountRepo{ComputeClientFactory: computeClientFactory}
+		d.cloud.SubscriptionID = "cloud-sub"
+		d.cloud.ResourceGroup = "cloud-rg"
+	})
+	ginkgo.AfterEach(func() {
+		ctrl.Finish()
+	})
+
+	// The mock has the one read and no other call, so a call that the driver must not make fails the test. The response has
+	// the capabilities of the request, and nothing of the volume context, the parameters or the mutable parameters. The
+	// expected capabilities are made apart from the request, so a change of a capability in place fails the test.
+	ginkgo.DescribeTable("confirms the requested capabilities of a file share that exists, whatever its state",
+		func(ctx context.Context, share *armfileshares.FileShare) {
+			expectClient()
+			expectRead(share, nil)
+
+			resp, err := d.ValidateVolumeCapabilities(ctx, validateRequest(handle, supportedCaps()))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(&csi.ValidateVolumeCapabilitiesResponse{
+				Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{VolumeCapabilities: supportedCaps()},
+			}))
+		},
+		ginkgo.Entry("a file share that is ready", &armfileshares.FileShare{Properties: &armfileshares.FileShareProperties{
+			ProvisioningState: to.Ptr(armfileshares.FileShareProvisioningStateSucceeded),
+		}}),
+		ginkgo.Entry("a file share in the Failed state", &armfileshares.FileShare{Properties: &armfileshares.FileShareProperties{
+			ProvisioningState: to.Ptr(armfileshares.FileShareProvisioningStateFailed),
+		}}),
+	)
+
+	// The response confirms all the capabilities or none of them, and it gives the reason. The reasons are the ones of CreateVolume.
+	// The mock expects the read, so a check of the capabilities before the read fails the test.
+	ginkgo.DescribeTable("does not confirm any capability when one of them is not supported",
+		func(ctx context.Context, caps []*csi.VolumeCapability, expectedMessage string) {
+			expectClient()
+			expectRead(&armfileshares.FileShare{}, nil)
+
+			resp, err := d.ValidateVolumeCapabilities(ctx, validateRequest(handle, caps))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(&csi.ValidateVolumeCapabilitiesResponse{Message: expectedMessage}))
+		},
+		ginkgo.Entry("block access", []*csi.VolumeCapability{blockCap}, "driver does not support block volumes"),
+		ginkgo.Entry("a capability that is supported, and then one that is not",
+			[]*csi.VolumeCapability{mountCap(csi.VolumeCapability_AccessMode_SINGLE_NODE_WRITER), blockCap}, "driver does not support block volumes"),
+	)
+
+	ginkgo.It("returns the mapped error for an error of the read", func(ctx context.Context) {
+		expectClient()
+		expectRead(nil, notFound)
+
+		_, err := d.ValidateVolumeCapabilities(ctx, validateRequest(handle, supportedCaps()))
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.NotFound, "The Resource was not found. File share "+handle+".")))
+	})
+
+	// Classic checks the list of capabilities before it parses the handle. The mocks have no expectation, so a call to Azure fails the test.
+	ginkgo.DescribeTable("returns InvalidArgument for a request that is not valid, and calls nothing",
+		func(ctx context.Context, volumeID string, caps []*csi.VolumeCapability, expectedMessage string) {
+			_, err := d.ValidateVolumeCapabilities(ctx, validateRequest(volumeID, caps))
+			gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument, expectedMessage)))
+		},
+		ginkgo.Entry("no capabilities", handle, []*csi.VolumeCapability(nil), missingCapabilities),
+		ginkgo.Entry("a handle with a suffix for a later driver version", handle+"#suffix", supportedCaps(),
+			"volume handle "+handle+"#suffix has a format that this driver version does not support: update the driver"),
+	)
+
+	ginkgo.It("stops before the file share when there is no client for the subscription", func(ctx context.Context) {
+		computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(nil, errors.New("no client"))
+
+		_, err := d.ValidateVolumeCapabilities(ctx, validateRequest(handle, supportedCaps()))
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share client for subscription other-sub: no client")))
+	})
+})

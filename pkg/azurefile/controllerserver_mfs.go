@@ -570,11 +570,38 @@ func optionalInt32String(value *int32) string {
 	return strconv.Itoa(int(*value))
 }
 
-// The other methods of fileSharesResourceProvider are placeholders until each file share operation is implemented.
+// validateVolumeCapabilities confirms the requested capabilities for the Microsoft.FileShares file share that a volume handle names
+func (d *fileSharesResourceProvider) validateVolumeCapabilities(ctx context.Context, req *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
+	volumeID := req.GetVolumeId()
+	volCaps := req.GetVolumeCapabilities()
+	if len(volCaps) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "Volume capabilities not provided")
+	}
 
-func (d *fileSharesResourceProvider) validateVolumeCapabilities(_ context.Context, _ *csi.ValidateVolumeCapabilitiesRequest) (*csi.ValidateVolumeCapabilitiesResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "fileSharesResourceProvider.validateVolumeCapabilities is not implemented")
+	id, err := GetMFSFileShareInfo(volumeID)
+	if err != nil {
+		return nil, err
+	}
+
+	client, err := d.getFileSharesRPClientForSub(id.SubscriptionID)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to get file share client for subscription %s: %v", id.SubscriptionID, err)
+	}
+	// Only the existence of the file share counts, as in classic. The service reports a file share that is being deleted
+	// with its old state until it is gone, so the state would not help.
+	if _, err := client.Get(ctx, id.ResourceGroup, id.Name); err != nil {
+		return nil, toMFSStatusError(err, id.String())
+	}
+
+	// Differs from classic: the capabilities are checked, and the response confirms all of them or none of them,
+	// as the CSI spec requires. Classic confirms the capabilities with no check.
+	if err := isValidVolumeCapabilities(volCaps); err != nil {
+		return &csi.ValidateVolumeCapabilitiesResponse{Message: err.Error()}, nil
+	}
+	return &csi.ValidateVolumeCapabilitiesResponse{Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{VolumeCapabilities: volCaps}}, nil
 }
+
+// createSnapshot and deleteSnapshot are placeholders until snapshots of a file share are implemented.
 
 func (d *fileSharesResourceProvider) createSnapshot(_ context.Context, _ *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "fileSharesResourceProvider.createSnapshot is not implemented")
