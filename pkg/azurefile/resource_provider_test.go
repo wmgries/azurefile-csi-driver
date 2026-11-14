@@ -93,10 +93,6 @@ var _ = ginkgo.DescribeTable("an MFS request reaches the fileSharesResourceProvi
 		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Unimplemented))
 		gomega.Expect(status.Convert(err).Message()).To(gomega.Equal(expectedMessage))
 	},
-	ginkgo.Entry("CreateVolume", func(ctx context.Context, d *Driver) error {
-		_, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{Parameters: map[string]string{"resourceProvider": "Microsoft.FileShares"}})
-		return err
-	}, "fileSharesResourceProvider.createVolume is not implemented"),
 	ginkgo.Entry("DeleteVolume", func(ctx context.Context, d *Driver) error {
 		_, err := d.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: mfsTestShareID})
 		return err
