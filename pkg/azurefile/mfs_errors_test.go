@@ -46,6 +46,34 @@ func newTestARMError(statusCode int, errorCode, message string) error {
 	return runtime.NewResponseErrorWithErrorCode(resp, errorCode)
 }
 
+// A 404 is a missing resource unless its error code is a higher priority one, because a caller takes a missing resource
+// for a reason to create it.
+func TestIsMFSNotFound(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "a missing resource", err: newTestARMError(http.StatusNotFound, "ResourceNotFound", "Not found."), want: true},
+		{name: "a missing resource group", err: newTestARMError(http.StatusNotFound, "ResourceGroupNotFound", "Not found."), want: true},
+		{name: "a missing parent", err: newTestARMError(http.StatusNotFound, "ParentResourceNotFound", "Not found."), want: true},
+		{name: "a 404 with no code", err: newTestARMError(http.StatusNotFound, "", "Not found."), want: true},
+		{name: "wrapped", err: fmt.Errorf("get failed: %w", newTestARMError(http.StatusNotFound, "ResourceNotFound", "Not found.")), want: true},
+		{name: "404 with the code of a missing permission", err: newTestARMError(http.StatusNotFound, "AuthorizationFailed", "No permission."), want: false},
+		{name: "404 with the code of an Azure Policy denial", err: newTestARMError(http.StatusNotFound, "RequestDisallowedByPolicy", "Denied."), want: false},
+		{name: "404 with the code of a lock", err: newTestARMError(http.StatusNotFound, "ScopeLocked", "Locked."), want: false},
+		{name: "403", err: newTestARMError(http.StatusForbidden, "Forbidden", "Not allowed."), want: false},
+		{name: "409", err: newTestARMError(http.StatusConflict, "Conflict", "Conflict."), want: false},
+		{name: "an error that is not from ARM", err: errors.New("not found"), want: false},
+		{name: "no error", err: nil, want: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, isMFSNotFound(test.err))
+		})
+	}
+}
+
 func TestToMFSStatusError(t *testing.T) {
 	const resourceID = "/subscriptions/s/resourceGroups/r/providers/Microsoft.FileShares/fileShares/f"
 	tests := []struct {
@@ -59,6 +87,13 @@ func TestToMFSStatusError(t *testing.T) {
 			err:         newTestARMError(http.StatusConflict, "-2131750909", "Maximum number of FileShare resources in a subscription has been exceeded. Current count: 5, Limit: 5"),
 			wantCode:    codes.ResourceExhausted,
 			wantMessage: "Maximum number of FileShare resources in a subscription has been exceeded. Current count: 5, Limit: 5. File share " + resourceID + ". Delete file shares that are not used, or use another subscription.",
+		},
+		{
+			// The response body of a live test, for a file share with a private endpoint connection.
+			name:        "file share still has private endpoint connections",
+			err:         newTestARMError(http.StatusConflict, "-2131750906", "Can be deleted only if there are no private endpoint connections in this file share."),
+			wantCode:    codes.FailedPrecondition,
+			wantMessage: "Can be deleted only if there are no private endpoint connections in this file share. File share " + resourceID + ". Delete the private endpoints that connect to this file share. The driver deletes the file share on the next retry.",
 		},
 		{
 			// azclient turns a 429 into this error, also on a status poll, and it returns this error without

@@ -18,14 +18,11 @@ package azurefile
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -67,6 +64,19 @@ func mfsVolumeLockKey(id MFSVolumeID) string {
 	return strings.ToLower(id.String())
 }
 
+// findMFSOwnerTag returns the value of the ownership tag of a file share, and whether the file share has the tag.
+// The service keeps the case of a tag name, but a tag name is not case sensitive.
+// CreateVolume compares the value with the volume name. DeleteVolume checks only that the tag exists, because a
+// handle has no volume name.
+func findMFSOwnerTag(tags map[string]*string) (string, bool) {
+	for key, value := range tags {
+		if strings.EqualFold(key, mfsVolumeNameTag) {
+			return ptr.Deref(value, ""), true
+		}
+	}
+	return "", false
+}
+
 // ensureMFSFileShare creates the file share, or returns an existing file share that the driver created for this
 // volume. A request with the same volume name finds its own file share again, so a retry is safe.
 //
@@ -76,8 +86,7 @@ func mfsVolumeLockKey(id MFSVolumeID) string {
 func (d *fileSharesResourceProvider) ensureMFSFileShare(ctx context.Context, client filesharesrpclient.Interface, id MFSVolumeID, opts *mfsCreateOptions, volName string) (*armfileshares.FileShare, error) {
 	share, err := client.Get(ctx, id.ResourceGroup, id.Name)
 	if err != nil {
-		var respErr *azcore.ResponseError
-		if !errors.As(err, &respErr) || respErr == nil || respErr.StatusCode != http.StatusNotFound {
+		if !isMFSNotFound(err) {
 			return nil, toMFSStatusError(err, id.String())
 		}
 	} else {
@@ -114,14 +123,11 @@ func checkExistingMFSFileShare(share *armfileshares.FileShare, id MFSVolumeID, o
 	}
 	props := share.Properties
 
-	// The service keeps the case of a tag name, but a tag name is not case sensitive.
-	var owner string
-	for key, value := range share.Tags {
-		if strings.EqualFold(key, mfsVolumeNameTag) {
-			owner = ptr.Deref(value, "")
-		}
-	}
-	if owner != volName {
+	// The ownership check comes first, so the driver never sends a PUT for the file share of another volume, also
+	// when that file share failed.
+	// Differs from classic: only a file share that the driver created for this volume is used. Classic uses any
+	// existing file share that is large enough. Two volumes on one file share would have the same handle.
+	if owner, _ := findMFSOwnerTag(share.Tags); owner != volName {
 		return false, status.Errorf(codes.AlreadyExists, "file share %s already exists and belongs to another volume: %s supports one volume for each file share, use a different shareName, or include ${pvc.metadata.name} in shareName", id, microsoftFileShares)
 	}
 
@@ -351,10 +357,73 @@ func newMFSVolumeContext(parameters map[string]string, opts *mfsCreateOptions, h
 	return volumeContext
 }
 
-// The other methods of fileSharesResourceProvider are placeholders until each file share operation is implemented.
-func (d *fileSharesResourceProvider) deleteVolume(_ context.Context, _ *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "fileSharesResourceProvider.deleteVolume is not implemented")
+// deleteVolume deletes the file share that a volume handle names
+func (d *fileSharesResourceProvider) deleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (resp *csi.DeleteVolumeResponse, returnedErr error) {
+	volumeID := req.GetVolumeId()
+	if err := d.ValidateControllerServiceRequest(csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "invalid delete volume request: %v", req)
+	}
+
+	if acquired := d.volumeLocks.TryAcquire(volumeID); !acquired {
+		return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, volumeID)
+	}
+	defer d.volumeLocks.Release(volumeID)
+
+	// Differs from classic: a handle that does not parse returns InvalidArgument. Classic returns success, which
+	// would let Kubernetes forget the volume while the file share stays in Azure.
+	id, err := GetMFSFileShareInfo(volumeID)
+	if err != nil {
+		return nil, err
+	}
+
+	mc := csiMetrics.NewCSIMetricContext("controller_delete_volume").WithBasicVolumeInfo(id.ResourceGroup, id.SubscriptionID, d.Name)
+	defer func() {
+		mc.WithAdditionalVolumeInfo(VolumeID, volumeID).Observe(returnedErr == nil)
+	}()
+
+	client, err := d.getFileSharesRPClientForSub(id.SubscriptionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.deleteMFSFileShare(ctx, client, *id); err != nil {
+		return nil, err
+	}
+	return &csi.DeleteVolumeResponse{}, nil
 }
+
+// deleteMFSFileShare deletes the file share if the driver created it, and waits for the operation. A file share
+// that does not exist counts as deleted.
+func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, client filesharesrpclient.Interface, id MFSVolumeID) error {
+	share, err := client.Get(ctx, id.ResourceGroup, id.Name)
+	if err != nil {
+		if isMFSNotFound(err) {
+			klog.V(2).Infof("file share(%s) does not exist, skip deleting", id)
+			return nil
+		}
+		return toMFSStatusError(err, id.String())
+	}
+
+	// Differs from classic: only a file share with the ownership tag is deleted. Classic deletes the file share
+	// with no check. A handle has no volume name, so only the tag key counts.
+	if _, found := findMFSOwnerTag(share.Tags); !found {
+		return status.Errorf(codes.FailedPrecondition, "file share %s was not created by the driver for a PersistentVolume, so the driver does not delete it: set the reclaim policy of the PersistentVolume to Retain, or delete the file share", id)
+	}
+
+	klog.V(2).Infof("begin to delete file share(%s)", id)
+	start := time.Now()
+	// The service returns 204 for a file share that is gone. ARM returns 404 only when the resource group is gone.
+	if err := client.Delete(ctx, id.ResourceGroup, id.Name); err != nil {
+		if !isMFSNotFound(err) {
+			return toMFSStatusError(err, id.String())
+		}
+		klog.Warningf("DeleteFileShare(%s) failed with error(%v), return as success", id, err)
+		return nil
+	}
+	klog.V(2).Infof("delete file share %s successfully in %s", id, time.Since(start).Round(time.Millisecond))
+	return nil
+}
+
+// The other methods of fileSharesResourceProvider are placeholders until each file share operation is implemented.
 
 func (d *fileSharesResourceProvider) controllerExpandVolume(_ context.Context, _ *csi.ControllerExpandVolumeRequest) (*csi.ControllerExpandVolumeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "fileSharesResourceProvider.controllerExpandVolume is not implemented")
