@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -33,6 +34,8 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
+	csiMetrics "sigs.k8s.io/azurefile-csi-driver/pkg/metrics"
+	"sigs.k8s.io/azurefile-csi-driver/pkg/util"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpsnapshotclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
@@ -201,12 +204,124 @@ func newMFSFileShare(opts *mfsCreateOptions, volName string) armfileshares.FileS
 	return share
 }
 
-// The methods of fileSharesResourceProvider are placeholders until each file share operation is implemented.
+// createVolume creates the Microsoft.FileShares file share of a new volume, or returns the one that an earlier
+// attempt of the same request created. The checks and the lock come in the order of the classic createVolume.
+func (d *fileSharesResourceProvider) createVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
+	if err := d.ValidateControllerServiceRequest(csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME); err != nil {
+		klog.Errorf("invalid create volume req: %v", req)
+		return nil, err
+	}
 
-func (d *fileSharesResourceProvider) createVolume(_ context.Context, _ *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "fileSharesResourceProvider.createVolume is not implemented")
+	volName := req.GetName()
+	if len(volName) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "CreateVolume Name must be provided")
+	}
+	if err := isValidVolumeCapabilities(req.GetVolumeCapabilities()); err != nil {
+		return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("CreateVolume Volume capabilities not valid: %v", err))
+	}
+	// Differs from classic: restore and clone are not supported yet. The check comes before the lock and before
+	// any call to Azure.
+	if req.GetVolumeContentSource() != nil {
+		return nil, status.Errorf(codes.InvalidArgument, "restore from a snapshot and volume clone are not supported for %s volumes yet: create an empty volume and copy the data from a pod that mounts both volumes", microsoftFileShares)
+	}
+
+	requestGiB := util.RoundUpGiB(req.GetCapacityRange().GetRequiredBytes())
+	if requestGiB == 0 {
+		requestGiB = defaultAzureFileQuota
+		klog.Warningf("no quota specified, set as default value(%d GiB)", defaultAzureFileQuota)
+	}
+
+	if acquired := d.volumeLocks.TryAcquire(volName); !acquired {
+		return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, volName)
+	}
+	defer d.volumeLocks.Release(volName)
+
+	// Merge mutable parameters (from VolumeAttributesClass) into a copy of the parameters.
+	// Mutable parameters take precedence over storage class parameters.
+	// Differs from classic: a key in another case replaces the old key. Classic writes into the map of the request,
+	// where both keys stay and the map order decides which one wins.
+	parameters := make(map[string]string, len(req.GetParameters())+len(req.GetMutableParameters()))
+	for k, v := range req.GetParameters() {
+		parameters[k] = v
+	}
+	for k, v := range req.GetMutableParameters() {
+		setKeyValueInMap(parameters, k, v)
+	}
+
+	opts, err := parseMFSCreateParameters(parameters, volName, requestGiB, mfsCreateDefaults{
+		Location:       d.cloud.Location,
+		SubscriptionID: d.cloud.SubscriptionID,
+		ResourceGroup:  d.cloud.ResourceGroup,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	if strings.EqualFold(opts.NetworkEndpointType, serviceEndpoint) {
+		// set AllowedSubnets for the file share firewall setting
+		if opts.AllowedSubnets, err = d.updateSubnetServiceEndpoints(ctx, opts.VNetResourceGroup, opts.VNetName, opts.SubnetName); err != nil {
+			return nil, status.Errorf(codes.Internal, "update service endpoints failed with error: %v", err)
+		}
+	}
+
+	var volumeID string
+	mc := csiMetrics.NewCSIMetricContext("controller_create_volume").WithBasicVolumeInfo(opts.ResourceGroup, opts.SubscriptionID, d.Name)
+	isOperationSucceeded := false
+	defer func() {
+		mc.WithAdditionalVolumeInfo(VolumeID, volumeID).Observe(isOperationSucceeded)
+	}()
+
+	id := MFSVolumeID{SubscriptionID: opts.SubscriptionID, ResourceGroup: opts.ResourceGroup, Name: opts.ShareName}
+	client, err := d.getFileSharesRPClientForSub(id.SubscriptionID)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "failed to get file share client for subscription %s: %v", id.SubscriptionID, err)
+	}
+	share, err := d.ensureMFSFileShare(ctx, client, id, opts, volName)
+	if err != nil {
+		return nil, err
+	}
+
+	// The node mounts with these two values, and without them it would read the file share with its own identity.
+	hostName, mountName := ptr.Deref(share.Properties.HostName, ""), ptr.Deref(share.Properties.MountName, "")
+	if hostName == "" || mountName == "" {
+		return nil, status.Errorf(codes.Internal, "file share %s has no hostName or mountName", id)
+	}
+
+	volumeID = id.String()
+	isOperationSucceeded = true
+	return &csi.CreateVolumeResponse{
+		Volume: &csi.Volume{
+			VolumeId: volumeID,
+			// The actual provisioned capacity, which can be larger than the request
+			CapacityBytes: util.GiBToBytes(int64(ptr.Deref(share.Properties.ProvisionedStorageGiB, opts.SizeGiB))),
+			VolumeContext: newMFSVolumeContext(parameters, opts, hostName, mountName),
+		},
+	}, nil
 }
 
+// newMFSVolumeContext returns the volume context of a new volume: a copy of the parameters, with the values that
+// the node mounts with. setKeyValueInMap replaces a key that is spelled in another case, so the context has one
+// key for each setting.
+func newMFSVolumeContext(parameters map[string]string, opts *mfsCreateOptions, hostName, mountName string) map[string]string {
+	volumeContext := make(map[string]string, len(parameters)+6)
+	for k, v := range parameters {
+		volumeContext[k] = v
+	}
+	setKeyValueInMap(volumeContext, serverNameField, hostName)
+	setKeyValueInMap(volumeContext, shareNameField, mountName)
+	// The node mounts <server>:/<storageAccount>/<shareName>. The account is the first DNS label of the host name.
+	account, _, _ := strings.Cut(hostName, ".")
+	setKeyValueInMap(volumeContext, storageAccountField, account)
+	setKeyValueInMap(volumeContext, protocolField, nfs)
+	setKeyValueInMap(volumeContext, encryptInTransitField, strconv.FormatBool(opts.EncryptInTransit))
+	// The node has no pvc and pv names to replace the templates of the folder name with.
+	if opts.FolderName != "" {
+		setKeyValueInMap(volumeContext, folderNameField, opts.FolderName)
+	}
+	return volumeContext
+}
+
+// The other methods of fileSharesResourceProvider are placeholders until each file share operation is implemented.
 func (d *fileSharesResourceProvider) deleteVolume(_ context.Context, _ *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "fileSharesResourceProvider.deleteVolume is not implemented")
 }
