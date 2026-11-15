@@ -891,6 +891,13 @@ func (d *Driver) GetAccountInfo(ctx context.Context, volumeID string, secrets, r
 		// ignore volumeID parsing error
 		klog.V(6).Infof("parsing volumeID(%s) return with error: %v", volumeID, err)
 		err = nil
+		// Differs from classic: an MFS handle has the subscription and the resource group of the file share, and the
+		// volume context of a static volume does not have to repeat them. The values only label the metrics of the
+		// mount, so without them a file share of another subscription would show the subscription of the cluster.
+		resourceID, _, _ := strings.Cut(volumeID, "#")
+		if share, _, ok := parseMFSResourceID(resourceID, false); ok {
+			rgName, subsID = share.ResourceGroup, share.SubscriptionID
+		}
 	}
 
 	var protocol, accountKey, secretName, pvcNamespace string

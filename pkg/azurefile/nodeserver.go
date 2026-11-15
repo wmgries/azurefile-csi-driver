@@ -338,14 +338,11 @@ func (d *Driver) NodeStageVolume(ctx context.Context, req *csi.NodeStageVolumeRe
 	}
 
 	volumeID := req.GetVolumeId()
-	context := req.GetVolumeContext()
-
-	// The classic mount code takes the account name from the volume handle, which an MFS handle cannot give. A volume
-	// that has server, shareName, and storageAccount in its context does not need the handle, so it mounts through the
-	// classic path.
-	if isMFSResourceID(volumeID) && (getValueInMap(context, serverNameField) == "" ||
-		getValueInMap(context, shareNameField) == "" || getValueInMap(context, storageAccountField) == "") {
-		return nil, newUnsupportedHandleError(volumeID)
+	// With the Microsoft.FileShares option on, an MFS volume gets the context that the classic mount code below reads.
+	// Every other volume gets its context back with no change.
+	context, err := d.getNodeStageContext(ctx, volumeID, req.GetVolumeContext())
+	if err != nil {
+		return nil, err
 	}
 
 	serviceAccountTokens := getServiceAccountTokens(req.GetSecrets(), context)

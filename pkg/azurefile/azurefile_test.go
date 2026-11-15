@@ -953,6 +953,43 @@ func TestGetAccountInfoExplicitSecretNamespace(t *testing.T) {
 	}
 }
 
+// The resource group and the subscription of an MFS volume come from its handle, so that a static volume of another
+// subscription does not show the subscription of the cluster in the metrics of the mount. The volume context of a
+// static volume does not have to repeat them.
+func TestGetAccountInfoSubscriptionAndResourceGroup(t *testing.T) {
+	const mfsHandle = "/subscriptions/handle-sub/resourceGroups/handle-rg/providers/Microsoft.FileShares/fileShares/share1"
+	nfsContext := map[string]string{serverNameField: "fs-abc.z1.file.storage.azure.net", shareNameField: "mount1", protocolField: nfs}
+	tests := []struct {
+		name       string
+		volumeID   string
+		reqContext map[string]string
+		expectRG   string
+		expectSub  string
+	}{
+		{"an MFS handle", mfsHandle, nfsContext, "handle-rg", "handle-sub"},
+		{"an MFS handle with a suffix", mfsHandle + "#suffix", nfsContext, "handle-rg", "handle-sub"},
+		{"an MFS handle and a volume context that sets both", mfsHandle, map[string]string{
+			serverNameField: "fs-abc.z1.file.storage.azure.net", shareNameField: "mount1", protocolField: nfs,
+			subscriptionIDField: "context-sub", resourceGroupField: "context-rg",
+		}, "context-rg", "context-sub"},
+		{"a handle that is not a file share handle", "pv-volume", nfsContext, "cluster-rg", "cluster-sub"},
+		{"a classic handle", "classic-rg#account#share", nfsContext, "classic-rg", "cluster-sub"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			d := NewFakeDriver()
+			d.cloud = &storage.AccountRepo{}
+			d.cloud.SubscriptionID = "cluster-sub"
+			d.cloud.ResourceGroup = "cluster-rg"
+
+			rgName, _, _, _, _, subsID, _, _, err := d.GetAccountInfo(context.Background(), test.volumeID, nil, test.reqContext) //nolint:dogsled // Only the two values are relevant to this test.
+			assert.NoError(t, err)
+			assert.Equal(t, test.expectRG, rgName)
+			assert.Equal(t, test.expectSub, subsID)
+		})
+	}
+}
+
 func TestGetAccountInfoCacheWriteback(t *testing.T) {
 	t.Run("cache hit does not refresh cache entry timestamp", func(t *testing.T) {
 		d := NewFakeDriver()

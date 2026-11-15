@@ -1141,7 +1141,8 @@ func TestNodeStageVolume(t *testing.T) {
 	errorSource := `\\test_servername\test_sharename`
 	errorSourceNFS := `test_servername.file.core.windows.net:/test_servername/test_sharename`
 	mfsVolumeID := "/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z"
-	errMFSVolumeID := status.Error(codes.InvalidArgument, "volume handle "+mfsVolumeID+" has a format that this driver version does not support: update the driver")
+	errMFSVolumeID := status.Error(codes.InvalidArgument, "volume handle "+mfsVolumeID+" is for Microsoft.FileShares, which is not enabled: use the --enable-microsoft-fileshares driver option to enable it")
+	errMFSWindows := status.Error(codes.InvalidArgument, "Microsoft.FileShares volumes use NFS, which Windows nodes do not support: schedule the pod on a Linux node")
 
 	secrets := map[string]string{
 		"accountname": "k8s",
@@ -1154,6 +1155,24 @@ func TestNodeStageVolume(t *testing.T) {
 	mockResolver := NewMockResolver(ctrl)
 	mockDirectVolume := NewMockDirectVolume(ctrl)
 	d.isKataNode = false
+
+	// startFakeProxy starts an azurefile-proxy that accepts every mount, and points the driver at it.
+	startFakeProxy := func() {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("failed to start fake proxy listener: %v", err)
+		}
+		proxyServer := grpc.NewServer()
+		mount_azurefile.RegisterMountServiceServer(proxyServer, &fakeProxyMountServer{})
+		go func() {
+			_ = proxyServer.Serve(listener)
+		}()
+		d.azurefileProxyEndpoint = listener.Addr().String()
+		t.Cleanup(func() {
+			proxyServer.Stop()
+			_ = listener.Close()
+		})
+	}
 
 	tests := []struct {
 		desc          string
@@ -1174,6 +1193,10 @@ func TestNodeStageVolume(t *testing.T) {
 		enableAZNFSForNFSMounts  bool
 		shouldEnableProxy        bool
 		storageEndpointSuffix    string
+		enableMFS                bool
+		// emptyCloudConfig runs the row with the cloud config that a node gets with --allow-empty-cloud-config: no
+		// environment and no client factory.
+		emptyCloudConfig bool
 	}{
 		{
 			desc:        "[Error] Volume ID missing",
@@ -1494,6 +1517,74 @@ func TestNodeStageVolume(t *testing.T) {
 				}},
 			skipOnWindows: true,
 			expectedErr:   testutil.TestError{},
+		},
+		// The rows below, up to the one for the option off, run with the Microsoft.FileShares option on. On Windows the
+		// hook returns its error before anything else, so they expect that error there. The mock client factory of the
+		// loop has no expectation for a file share client, so a call to Azure fails the test.
+		{
+			desc: "[Success] Microsoft.FileShares volume ID with server and shareName, and no storageAccount",
+			req: &csi.NodeStageVolumeRequest{VolumeId: mfsVolumeID, StagingTargetPath: sourceTest,
+				VolumeCapability: &stdVolCap,
+				VolumeContext: map[string]string{
+					shareNameField:  "test_sharename",
+					serverNameField: "fs-abc.z22.file.storage.azure.net",
+				}},
+			enableMFS:         true,
+			shouldEnableProxy: true,
+			setup:             startFakeProxy,
+			expectedErr:       testutil.TestError{WindowsError: errMFSWindows},
+		},
+		// A node that runs with --allow-empty-cloud-config has no environment and no client factory. A static volume with
+		// server and shareName needs neither, because the node reads nothing from Azure.
+		{
+			desc: "[Success] Microsoft.FileShares volume ID with server and shareName, and an empty cloud config",
+			req: &csi.NodeStageVolumeRequest{VolumeId: mfsVolumeID, StagingTargetPath: sourceTest,
+				VolumeCapability: &stdVolCap,
+				VolumeContext: map[string]string{
+					shareNameField:  "test_sharename",
+					serverNameField: "fs-abc.z22.file.storage.azure.net",
+				}},
+			enableMFS:         true,
+			emptyCloudConfig:  true,
+			shouldEnableProxy: true,
+			setup:             startFakeProxy,
+			expectedErr:       testutil.TestError{WindowsError: errMFSWindows},
+		},
+		{
+			desc: "[Success] Microsoft.FileShares volume ID with a suffix, server, shareName, and storageAccount",
+			req: &csi.NodeStageVolumeRequest{VolumeId: mfsVolumeID + "#suffix", StagingTargetPath: sourceTest,
+				VolumeCapability: &stdVolCap,
+				VolumeContext: map[string]string{
+					protocolField:       "nfs",
+					shareNameField:      "test_sharename",
+					serverNameField:     "fs-abc.z22.file.storage.azure.net",
+					storageAccountField: "fs-abc",
+				}},
+			enableMFS:   true,
+			expectedErr: testutil.TestError{WindowsError: errMFSWindows},
+		},
+		{
+			desc: "[Error] Microsoft.FileShares volume ID without server and shareName",
+			req: &csi.NodeStageVolumeRequest{VolumeId: mfsVolumeID, StagingTargetPath: sourceTest,
+				VolumeCapability: &stdVolCap,
+				VolumeContext:    map[string]string{protocolField: "nfs"}},
+			enableMFS: true,
+			expectedErr: testutil.TestError{
+				DefaultError: status.Error(codes.Unimplemented, "reading the host name and the mount name of the file share is not implemented"),
+				WindowsError: errMFSWindows,
+			},
+		},
+		// The guard for an MFS handle comes before the workload identity skip, which returns success. This row also
+		// has the option off after the rows with it on, so that an option left on by an earlier row shows up.
+		{
+			desc: "[Error] Microsoft.FileShares volume ID without the three keys, with clientID, and the option off",
+			req: &csi.NodeStageVolumeRequest{VolumeId: mfsVolumeID, StagingTargetPath: sourceTest,
+				VolumeCapability: &stdVolCap,
+				VolumeContext:    map[string]string{clientIDField: "test_clientid"}},
+			expectedErr: testutil.TestError{
+				DefaultError: errMFSVolumeID,
+				WindowsError: errMFSVolumeID,
+			},
 		},
 		{
 			desc: "[Error] NFS + use-aznfs-for-nfs-mounts requires azurefile-proxy",
@@ -1851,6 +1942,7 @@ func TestNodeStageVolume(t *testing.T) {
 		}
 		d.useAZNFSForNFSMounts = false
 		d.enableAzurefileProxy = false
+		d.enableMicrosoftFileShares = test.enableMFS
 		if test.enableAZNFSForNFSMounts {
 			d.WithEnableAznfsForNFSMounts()
 		}
@@ -1882,6 +1974,9 @@ func TestNodeStageVolume(t *testing.T) {
 			Environment:          &azclient.Environment{StorageEndpointSuffix: storageEndpointSuffix},
 			NetworkClientFactory: clientFactory,
 			ComputeClientFactory: clientFactory,
+		}
+		if test.emptyCloudConfig {
+			d.cloud = &storage.AccountRepo{}
 		}
 
 		_, err = d.NodeStageVolume(context.Background(), test.req)
