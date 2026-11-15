@@ -39,6 +39,10 @@ type mfsUnsupportedParameter struct {
 
 const mfsRemoveParameter = "remove the parameter"
 
+// mfsCreateFolderReason is the reason that createFolderIfNotExist does not apply, as a StorageClass parameter and as a
+// volume attribute.
+const mfsCreateFolderReason = "the driver creates the folder with FileREST and a storage account key, and " + microsoftFileShares + " does not support either"
+
 var (
 	mfsSMBOnly = mfsUnsupportedParameter{
 		reason: "the parameter applies to SMB only and " + microsoftFileShares + " supports NFS only",
@@ -101,7 +105,7 @@ var mfsUnsupportedParameters = map[string]mfsUnsupportedParameter{
 		fix:    mfsRemoveParameter,
 	},
 	createFolderIfNotExistField: {
-		reason: "the driver creates the folder with FileREST and a storage account key, and " + microsoftFileShares + " does not support either",
+		reason: mfsCreateFolderReason,
 		fix:    "remove the parameter, and create the folder from a pod that mounts the file share",
 	},
 	requireInfraEncryptionField: {
