@@ -95,6 +95,13 @@ func TestToMFSStatusError(t *testing.T) {
 			wantMessage: "The client does not have authorization to perform action. File share " + resourceID + ". Assign a role that includes Microsoft.FileShares/fileShares/* on that scope.",
 		},
 		{
+			// The error code decides before the HTTP status does, as for the other codes in this table.
+			name:        "permission denied by code wins over a not found status",
+			err:         newTestARMError(http.StatusNotFound, "AuthorizationFailed", "The client does not have authorization to perform action."),
+			wantCode:    codes.PermissionDenied,
+			wantMessage: "The client does not have authorization to perform action. File share " + resourceID + ". Assign a role that includes Microsoft.FileShares/fileShares/* on that scope.",
+		},
+		{
 			name:        "region not available",
 			err:         newTestARMError(http.StatusBadRequest, "LocationNotAvailableForResourceType", "The provided location 'x' is not available for resource type 'Microsoft.FileShares/fileShares'."),
 			wantCode:    codes.InvalidArgument,

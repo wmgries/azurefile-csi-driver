@@ -86,7 +86,7 @@ func toMFSStatusError(err error, resourceID string) error {
 	case respErr.ErrorCode == armCodeMissingSubscriptionRegistration:
 		return newMFSStatusError(codes.FailedPrecondition, message, resourceID,
 			`Register the resource provider that the message names, for example with "az provider register --namespace Microsoft.FileShares".`)
-	case respErr.ErrorCode == armCodeAuthorizationFailed || respErr.StatusCode == http.StatusForbidden:
+	case isMFSPermissionDenied(respErr):
 		return newMFSStatusError(codes.PermissionDenied, message, resourceID,
 			"Assign a role that includes Microsoft.FileShares/fileShares/* on that scope.")
 	case respErr.ErrorCode == armCodeLocationNotAvailable:
@@ -148,6 +148,11 @@ func getMFSErrorMessage(respErr *azcore.ResponseError) string {
 		}
 	}
 	return fmt.Sprintf("ARM returned HTTP status %d with error code %q", respErr.StatusCode, respErr.ErrorCode)
+}
+
+// isMFSPermissionDenied returns true for the ARM error of an identity that does not have a permission.
+func isMFSPermissionDenied(respErr *azcore.ResponseError) bool {
+	return respErr != nil && (respErr.ErrorCode == armCodeAuthorizationFailed || respErr.StatusCode == http.StatusForbidden)
 }
 
 // isMFSNotFound returns true for the ARM error of a resource that does not exist.

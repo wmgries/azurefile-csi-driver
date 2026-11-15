@@ -24,14 +24,18 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	volume "github.com/kata-containers/kata-containers/src/runtime/pkg/direct-volume"
 	"github.com/stretchr/testify/assert"
@@ -54,6 +58,7 @@ import (
 	"sigs.k8s.io/azurefile-csi-driver/test/utils/testutil"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/accountclient/mock_accountclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpclient/mock_filesharesrpclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/mock_azclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/storage"
 )
@@ -74,6 +79,9 @@ type fakeProxyMountServer struct {
 	mount_azurefile.UnimplementedMountServiceServer
 	lastMountOptions     []string
 	validateMountOptions func(mountOptions []string) bool
+
+	mu         sync.Mutex
+	lastSource string
 }
 
 func (s *fakeProxyMountServer) MountAzureFile(_ context.Context, req *mount_azurefile.MountAzureFileRequest) (*mount_azurefile.MountAzureFileResponse, error) {
@@ -81,7 +89,17 @@ func (s *fakeProxyMountServer) MountAzureFile(_ context.Context, req *mount_azur
 		return nil, errors.New("mount options validation failed")
 	}
 	s.lastMountOptions = append([]string{}, req.GetMountOptions()...)
+	s.mu.Lock()
+	s.lastSource = req.GetSource()
+	s.mu.Unlock()
 	return &mount_azurefile.MountAzureFileResponse{}, nil
+}
+
+// getLastSource returns the source of the last mount that the fake proxy accepted.
+func (s *fakeProxyMountServer) getLastSource() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastSource
 }
 
 func matchFlakyWindowsError(mainError error, substr string) bool {
@@ -1156,14 +1174,17 @@ func TestNodeStageVolume(t *testing.T) {
 	mockDirectVolume := NewMockDirectVolume(ctrl)
 	d.isKataNode = false
 
-	// startFakeProxy starts an azurefile-proxy that accepts every mount, and points the driver at it.
+	// startFakeProxy starts an azurefile-proxy that accepts every mount, and points the driver at it. fakeProxy is the
+	// server of the last start, and a row can check the source that it got.
+	var fakeProxy *fakeProxyMountServer
 	startFakeProxy := func() {
 		listener, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatalf("failed to start fake proxy listener: %v", err)
 		}
 		proxyServer := grpc.NewServer()
-		mount_azurefile.RegisterMountServiceServer(proxyServer, &fakeProxyMountServer{})
+		fakeProxy = &fakeProxyMountServer{}
+		mount_azurefile.RegisterMountServiceServer(proxyServer, fakeProxy)
 		go func() {
 			_ = proxyServer.Serve(listener)
 		}()
@@ -1194,6 +1215,13 @@ func TestNodeStageVolume(t *testing.T) {
 		shouldEnableProxy        bool
 		storageEndpointSuffix    string
 		enableMFS                bool
+		// fileShare and fileShareErr are what the node gets when it reads the file share of mfsVolumeID, for the rows
+		// with neither server nor shareName. A row with neither field has no client for file shares, so a read fails
+		// the test.
+		fileShare    *armfileshares.FileShare
+		fileShareErr error
+		// expectedProxySource is the source that the fake proxy gets, for a row that starts it with startFakeProxy.
+		expectedProxySource string
 	}{
 		{
 			desc:        "[Error] Volume ID missing",
@@ -1544,14 +1572,33 @@ func TestNodeStageVolume(t *testing.T) {
 			enableMFS:   true,
 			expectedErr: testutil.TestError{WindowsError: errMFSWindows},
 		},
+		// The node reads the host name and the mount name of the file share. The proxy is on, so encryptInTransit, which
+		// the hook sets to true, passes the check of the classic code.
 		{
-			desc: "[Error] Microsoft.FileShares volume ID without server and shareName",
+			desc: "[Success] Microsoft.FileShares volume ID without server and shareName, read from the file share",
 			req: &csi.NodeStageVolumeRequest{VolumeId: mfsVolumeID, StagingTargetPath: sourceTest,
 				VolumeCapability: &stdVolCap,
 				VolumeContext:    map[string]string{protocolField: "nfs"}},
-			enableMFS: true,
+			enableMFS:         true,
+			shouldEnableProxy: true,
+			setup:             startFakeProxy,
+			fileShare: &armfileshares.FileShare{Properties: &armfileshares.FileShareProperties{
+				HostName:  to.Ptr("fs-abc.z22.file.storage.azure.net"),
+				MountName: to.Ptr("test_sharename"),
+			}},
+			expectedProxySource: "fs-abc.z22.file.storage.azure.net:/fs-abc/test_sharename",
+			expectedErr:         testutil.TestError{WindowsError: errMFSWindows},
+		},
+		// The error of the hook is the error of NodeStageVolume, and the classic code does not wrap it.
+		{
+			desc: "[Error] Microsoft.FileShares volume ID without server and shareName, and no permission to read the file share",
+			req: &csi.NodeStageVolumeRequest{VolumeId: mfsVolumeID, StagingTargetPath: sourceTest,
+				VolumeCapability: &stdVolCap,
+				VolumeContext:    map[string]string{protocolField: "nfs"}},
+			enableMFS:    true,
+			fileShareErr: newTestARMError(http.StatusForbidden, "AuthorizationFailed", "No access."),
 			expectedErr: testutil.TestError{
-				DefaultError: status.Error(codes.Unimplemented, "reading the host name and the mount name of the file share is not implemented"),
+				DefaultError: status.Error(codes.PermissionDenied, "the identity that the node uses cannot read file share "+mfsVolumeID+": set server and shareName in volumeAttributes, or assign the Reader role to this identity on the file share. ARM message: No access."),
 				WindowsError: errMFSWindows,
 			},
 		},
@@ -1947,6 +1994,16 @@ func TestNodeStageVolume(t *testing.T) {
 		clientFactory := mock_azclient.NewMockClientFactory(ctrl)
 		mockAccountClient := mock_accountclient.NewMockInterface(ctrl)
 		clientFactory.EXPECT().GetAccountClientForSub(gomock.Any()).Return(mockAccountClient, nil).AnyTimes()
+		if test.fileShare != nil || test.fileShareErr != nil {
+			shareClient := mock_filesharesrpclient.NewMockInterface(ctrl)
+			getClient := clientFactory.EXPECT().GetFileSharesRPClientForSub("x").Return(shareClient, nil)
+			getShare := shareClient.EXPECT().Get(gomock.Any(), "y", "z").Return(test.fileShare, test.fileShareErr)
+			// On Windows the hook returns its error before the read.
+			if runtime.GOOS == "windows" {
+				getClient.AnyTimes()
+				getShare.AnyTimes()
+			}
+		}
 		storageEndpointSuffix := test.storageEndpointSuffix
 		if storageEndpointSuffix == "" {
 			storageEndpointSuffix = defaultStorageEndPointSuffix
@@ -1958,6 +2015,9 @@ func TestNodeStageVolume(t *testing.T) {
 		}
 
 		_, err = d.NodeStageVolume(context.Background(), test.req)
+		if test.expectedProxySource != "" && runtime.GOOS != "windows" {
+			assert.Equal(t, test.expectedProxySource, fakeProxy.getLastSource(), "test case: %s", test.desc)
+		}
 		// separate assertion for flaky error messages
 		if test.flakyWindowsErrorMessage != "" && runtime.GOOS == "windows" {
 			if !matchFlakyWindowsError(err, test.flakyWindowsErrorMessage) {
