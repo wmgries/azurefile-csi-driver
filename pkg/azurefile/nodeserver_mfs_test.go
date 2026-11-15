@@ -18,15 +18,23 @@ package azurefile
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"maps"
+	"net/http"
 	"runtime"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"k8s.io/component-base/metrics/legacyregistry"
 
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpclient/mock_filesharesrpclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/mock_azclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/storage"
 )
 
@@ -238,16 +246,184 @@ var _ = ginkgo.Describe("getNodeStageVolumeContext for Microsoft.FileShares", fu
 			"volume attributes server and shareName must be set together for a Microsoft.FileShares volume: set both, or remove both to read them from the file share"),
 	)
 
-	// The node reads the host name and the mount name from the file share when neither key is set. Until the node
-	// implements that, a volume without both keys returns an error.
-	ginkgo.DescribeTable("returns Unimplemented for a volume without server and shareName",
-		func(volumeContext map[string]string) {
-			result, err := getContext(handle, volumeContext)
-			gomega.Expect(result).To(gomega.BeNil())
-			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Unimplemented))
-		},
-		ginkgo.Entry("an empty context", map[string]string{}),
-		ginkgo.Entry("no context", nil),
-		ginkgo.Entry("only keys that the node ignores", map[string]string{"storageAccount": "fs-abc", "encryptInTransit": "true"}),
+	// A volume that sets neither server nor shareName is read from the file share. The specs for that read are in the
+	// next Describe, which has a mock client.
+})
+
+var _ = ginkgo.Describe("getNodeStageVolumeContext for Microsoft.FileShares reads the file share", func() {
+	const (
+		// The subscription and the resource group of the handle differ from the cloud config, and the share name
+		// differs from the mount name, so that a call with a value from the wrong place fails.
+		handle    = "/subscriptions/other-sub/resourceGroups/other-rg/providers/Microsoft.FileShares/fileShares/share-x"
+		host      = "fs-xyz.z05.file.storage.azure.net"
+		mountName = "mount-x"
+		clientID  = "11111111-2222-3333-4444-555555555555"
 	)
+
+	var (
+		ctrl        *gomock.Controller
+		provider    *fileSharesResourceProvider
+		factory     *mock_azclient.MockClientFactory
+		shareClient *mock_filesharesrpclient.MockInterface
+	)
+
+	// readyShare is a file share that the node can mount.
+	readyShare := func() *armfileshares.FileShare {
+		nfs := armfileshares.ProtocolNFS
+		hostName, mount := host, mountName
+		return &armfileshares.FileShare{Properties: &armfileshares.FileShareProperties{Protocol: &nfs, HostName: &hostName, MountName: &mount}}
+	}
+	// expectRead expects one read of the file share of the handle, with the context of the call.
+	expectRead := func(ctx context.Context, share *armfileshares.FileShare, err error) {
+		factory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(shareClient, nil)
+		shareClient.EXPECT().Get(gomock.Eq(ctx), "other-rg", "share-x").Return(share, err)
+	}
+
+	ginkgo.BeforeEach(func() {
+		if runtime.GOOS == "windows" {
+			ginkgo.Skip("the Windows check returns an error before the read")
+		}
+		ctrl = gomock.NewController(ginkgo.GinkgoT())
+		factory = mock_azclient.NewMockClientFactory(ctrl)
+		shareClient = mock_filesharesrpclient.NewMockInterface(ctrl)
+		driver := NewFakeDriver()
+		driver.cloud = &storage.AccountRepo{ComputeClientFactory: factory}
+		driver.cloud.SubscriptionID = "cloud-sub"
+		driver.cloud.ResourceGroup = "cloud-rg"
+		driver.cloud.Config.AzureAuthConfig.UseManagedIdentityExtension = true
+		driver.cloud.Config.AzureAuthConfig.UserAssignedIdentityID = clientID
+		provider = &fileSharesResourceProvider{driver}
+	})
+
+	// The controller registers its own cleanup with GinkgoT, which also runs for a spec that Windows skips above.
+	ginkgo.DescribeTable("uses the host name and the mount name of the file share",
+		func(ctx context.Context, volumeContext, expected map[string]string) {
+			expectRead(ctx, readyShare(), nil)
+			before := maps.Clone(volumeContext)
+
+			result, err := provider.getNodeStageVolumeContext(ctx, handle, volumeContext)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(result).To(gomega.Equal(expected))
+			// The request's map is not changed.
+			gomega.Expect(volumeContext).To(gomega.Equal(before))
+		},
+		ginkgo.Entry("no context", nil, map[string]string{
+			"protocol": "nfs", "server": host, "sharename": mountName, "storageaccount": "fs-xyz", "encryptintransit": "true",
+		}),
+		// A storageAccount in the input is replaced, and the other keys stay.
+		ginkgo.Entry("keys of the volume are kept, and a storageAccount is replaced",
+			map[string]string{"storageAccount": "stale", "mountPermissions": "0777", "encryptInTransit": "false"},
+			map[string]string{"protocol": "nfs", "server": host, "sharename": mountName, "storageaccount": "fs-xyz", "encryptintransit": "false", "mountPermissions": "0777"}),
+	)
+
+	ginkgo.DescribeTable("returns the error of the read",
+		func(ctx context.Context, readErr error, expectedCode codes.Code, expectedMessage string) {
+			expectRead(ctx, nil, readErr)
+
+			result, err := provider.getNodeStageVolumeContext(ctx, handle, nil)
+			gomega.Expect(result).To(gomega.BeNil())
+			gomega.Expect(status.Code(err)).To(gomega.Equal(expectedCode))
+			gomega.Expect(status.Convert(err).Message()).To(gomega.Equal(expectedMessage))
+		},
+		ginkgo.Entry("no permission, in a wrapped error", fmt.Errorf("get failed: %w", newTestARMError(http.StatusForbidden, "AuthorizationFailed", "No access.")),
+			codes.PermissionDenied,
+			"the identity "+clientID+" that the node uses cannot read file share "+handle+": set server and shareName in volumeAttributes, or assign the Reader role to this identity on the file share. ARM message: No access."),
+		ginkgo.Entry("no file share", newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found."),
+			codes.NotFound, "The Resource was not found. File share "+handle+"."),
+		// A policy denial has the status 403 too, and it is not a missing role, so the message has no hint to assign Reader.
+		ginkgo.Entry("an Azure Policy that denies the read", newTestARMError(http.StatusForbidden, "RequestDisallowedByPolicy", "Resource was disallowed by policy."),
+			codes.FailedPrecondition, "Resource was disallowed by policy. File share "+handle+". "+mfsPolicyDeniedHint),
+	)
+
+	// The message names the client ID that the cloud config sets: the user-assigned ID for a managed identity, and aadClientId otherwise.
+	ginkgo.DescribeTable("names the identity that the node uses in the permission error",
+		func(ctx context.Context, configure func(auth *azclient.AzureAuthConfig), expectedIdentity string) {
+			configure(&provider.cloud.Config.AzureAuthConfig)
+			expectRead(ctx, nil, newTestARMError(http.StatusForbidden, "AuthorizationFailed", "No access."))
+
+			_, err := provider.getNodeStageVolumeContext(ctx, handle, nil)
+			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.PermissionDenied))
+			gomega.Expect(status.Convert(err).Message()).To(gomega.HavePrefix(expectedIdentity + " that the node uses cannot read file share "))
+		},
+		// The default config of these specs is a managed identity with a user-assigned ID, and the 403 table above pins
+		// its message.
+		// The cloud config of a managed identity cluster can also have aadClientId set to the text "msi".
+		ginkgo.Entry("the system-assigned identity, with aadClientId msi", func(auth *azclient.AzureAuthConfig) {
+			auth.UserAssignedIdentityID = ""
+			auth.AADClientID = "msi"
+		}, "the identity"),
+		ginkgo.Entry("a user-assigned identity wins over aadClientId", func(auth *azclient.AzureAuthConfig) {
+			auth.AADClientID = "sp-client"
+		}, "the identity "+clientID),
+		// The user-assigned ID stays in the config, so that a service principal that uses it instead of aadClientId fails.
+		ginkgo.Entry("a service principal wins over a user-assigned ID that is left in the config", func(auth *azclient.AzureAuthConfig) {
+			auth.UseManagedIdentityExtension = false
+			auth.AADClientID = "sp-client"
+		}, "the identity sp-client"),
+	)
+
+	ginkgo.DescribeTable("returns an error for a file share that the node cannot mount",
+		func(ctx context.Context, share *armfileshares.FileShare, expectedCode codes.Code, expectedMessage string) {
+			expectRead(ctx, share, nil)
+
+			result, err := provider.getNodeStageVolumeContext(ctx, handle, nil)
+			gomega.Expect(result).To(gomega.BeNil())
+			gomega.Expect(status.Code(err)).To(gomega.Equal(expectedCode))
+			gomega.Expect(status.Convert(err).Message()).To(gomega.Equal(expectedMessage))
+		},
+		ginkgo.Entry("no properties", &armfileshares.FileShare{}, codes.Internal, "file share "+handle+" has no properties"),
+		ginkgo.Entry("another protocol", func() *armfileshares.FileShare {
+			share := readyShare()
+			smb := armfileshares.Protocol("SMB")
+			share.Properties.Protocol = &smb
+			return share
+		}(), codes.InvalidArgument,
+			`file share `+handle+` has the protocol "SMB": Microsoft.FileShares volumes support NFS only, use an NFS file share`),
+		ginkgo.Entry("no host name", func() *armfileshares.FileShare {
+			share := readyShare()
+			share.Properties.HostName = nil
+			return share
+		}(), codes.Internal, "file share "+handle+" has no hostName or mountName"),
+		ginkgo.Entry("an empty mount name", func() *armfileshares.FileShare {
+			share := readyShare()
+			empty := ""
+			share.Properties.MountName = &empty
+			return share
+		}(), codes.Internal, "file share "+handle+" has no hostName or mountName"),
+	)
+
+	// ARM returns the name of an enum value in its own case, and the service can change the case.
+	ginkgo.DescribeTable("mounts a file share with the protocol in another case, or with no protocol",
+		func(ctx context.Context, protocol *armfileshares.Protocol) {
+			share := readyShare()
+			share.Properties.Protocol = protocol
+			expectRead(ctx, share, nil)
+
+			result, err := provider.getNodeStageVolumeContext(ctx, handle, nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(result).To(gomega.Equal(map[string]string{
+				"protocol": "nfs", "server": host, "sharename": mountName, "storageaccount": "fs-xyz", "encryptintransit": "true",
+			}))
+		},
+		ginkgo.Entry("lower case", func() *armfileshares.Protocol { p := armfileshares.Protocol("nfs"); return &p }()),
+		ginkgo.Entry("no protocol", nil),
+	)
+
+	// The read comes after every check of the attributes, and the fsType check is the last of them. The volume sets neither
+	// server nor shareName, so a read before a check would reach the mock factory, which has no expectation and fails the spec.
+	ginkgo.It("rejects an attribute before it reads the file share", func(ctx context.Context) {
+		result, err := provider.getNodeStageVolumeContext(ctx, handle, map[string]string{"fsType": "ext4"})
+		gomega.Expect(result).To(gomega.BeNil())
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument,
+			`volume attribute "fsType" is "ext4": Microsoft.FileShares supports NFS only, set it to "nfs", or remove it`)))
+	})
+
+	ginkgo.It("returns Internal when the client of the subscription cannot be made", func(ctx context.Context) {
+		factory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(nil, errors.New("no client"))
+
+		result, err := provider.getNodeStageVolumeContext(ctx, handle, nil)
+		gomega.Expect(result).To(gomega.BeNil())
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share client for subscription other-sub: no client")))
+	})
+
 })

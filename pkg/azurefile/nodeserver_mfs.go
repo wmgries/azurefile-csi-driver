@@ -18,12 +18,17 @@ package azurefile
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"runtime"
 	"strings"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	csiMetrics "sigs.k8s.io/azurefile-csi-driver/pkg/metrics"
 )
@@ -60,8 +65,9 @@ func (d *Driver) getNodeStageContext(ctx context.Context, volumeID string, volum
 
 // getNodeStageVolumeContext returns the volume context that the classic NFS mount code of NodeStageVolume reads for a
 // Microsoft.FileShares volume: protocol, server, shareName, storageAccount, and encryptInTransit. The mount source is
-// <server>:/<storageAccount>/<shareName>. It returns a new map, except for a volume that needs no change.
-func (d *fileSharesResourceProvider) getNodeStageVolumeContext(_ context.Context, volumeID string, volumeContext map[string]string) (map[string]string, error) {
+// <server>:/<storageAccount>/<shareName>. A static volume that sets neither server nor shareName makes one read of the
+// file share, with the identity of the node. It returns a new map, except for a volume that needs no change.
+func (d *fileSharesResourceProvider) getNodeStageVolumeContext(ctx context.Context, volumeID string, volumeContext map[string]string) (map[string]string, error) {
 	// Differs from classic: the node returns an error on Windows. Classic has no check for NFS, and the mount fails with
 	// an error that does not name the cause.
 	if runtime.GOOS == "windows" {
@@ -112,8 +118,13 @@ func (d *fileSharesResourceProvider) getNodeStageVolumeContext(_ context.Context
 	if (server == "") != (shareName == "") {
 		return nil, status.Errorf(codes.InvalidArgument, "volume attributes server and shareName must be set together for a %s volume: set both, or remove both to read them from the file share", microsoftFileShares)
 	}
+	// Differs from classic: the node reads the host name and the mount name from the file share, because an MFS handle has
+	// neither. A classic handle has the account and the share, so the classic node makes no ARM call for an NFS mount,
+	// except to get an account key when createFolderIfNotExist has a folderName.
 	if server == "" {
-		return nil, status.Error(codes.Unimplemented, "reading the host name and the mount name of the file share is not implemented")
+		if server, shareName, err = d.readMFSMountNames(ctx, id); err != nil {
+			return nil, err
+		}
 	}
 
 	nodeContext := make(map[string]string, len(volumeContext)+5)
@@ -136,4 +147,65 @@ func (d *fileSharesResourceProvider) getNodeStageVolumeContext(_ context.Context
 	account, _, _ := strings.Cut(server, ".")
 	setKeyValueInMap(nodeContext, storageAccountField, account)
 	return nodeContext, nil
+}
+
+// readMFSMountNames returns the host name and the mount name of the file share that a handle names. It reads the file
+// share with the identity of the node.
+func (d *fileSharesResourceProvider) readMFSMountNames(ctx context.Context, id *MFSVolumeID) (hostName, mountName string, err error) {
+	client, err := d.getFileSharesRPClientForSub(id.SubscriptionID)
+	if err != nil {
+		return "", "", err
+	}
+	share, err := client.Get(ctx, id.ResourceGroup, id.Name)
+	if err != nil {
+		return "", "", d.toMFSNodeReadError(err, id)
+	}
+	if share == nil || share.Properties == nil {
+		return "", "", status.Errorf(codes.Internal, "file share %s has no properties", id)
+	}
+
+	// Differs from classic: the node returns an error for a file share that is not NFS, which it cannot mount. Classic
+	// does not read the file share. A file share with no protocol counts as NFS, as every file share does today. Remove
+	// this check when the node mounts SMB file shares of Microsoft.FileShares.
+	if protocol := share.Properties.Protocol; protocol != nil && !strings.EqualFold(string(*protocol), string(armfileshares.ProtocolNFS)) {
+		return "", "", status.Errorf(codes.InvalidArgument, "file share %s has the protocol %q: %s volumes support NFS only, use an NFS file share", id, string(*protocol), microsoftFileShares)
+	}
+
+	hostName, mountName = ptr.Deref(share.Properties.HostName, ""), ptr.Deref(share.Properties.MountName, "")
+	if hostName == "" || mountName == "" {
+		return "", "", status.Errorf(codes.Internal, "file share %s has no hostName or mountName", id)
+	}
+	klog.V(2).Infof("read hostName(%s) and mountName(%s) of file share(%s) for the mount", hostName, mountName, id)
+	return hostName, mountName, nil
+}
+
+// toMFSNodeReadError maps the error of the read of a file share on the node to a gRPC status.
+// Differs from classic: a permission error returns PermissionDenied, with what the customer can do and the message of
+// ARM. Classic returns InvalidArgument for every error of its account key lookup, with the text of the ARM error and
+// no hint.
+func (d *fileSharesResourceProvider) toMFSNodeReadError(err error, id *MFSVolumeID) error {
+	var respErr *azcore.ResponseError
+	if !errors.As(err, &respErr) || !isMFSPermissionDenied(respErr) {
+		return toMFSStatusError(err, id.String())
+	}
+	identity := "the identity"
+	if clientID := d.nodeIdentityClientID(); clientID != "" {
+		identity += " " + clientID
+	}
+	return status.Errorf(codes.PermissionDenied,
+		"%s that the node uses cannot read file share %s: set server and shareName in volumeAttributes, or assign the Reader role to this identity on the file share. ARM message: %s",
+		identity, id, strings.TrimSpace(getMFSErrorMessage(respErr)))
+}
+
+// nodeIdentityClientID returns the client ID that the cloud config sets for the identity that the node uses for ARM
+// calls: the user-assigned identity ID for a managed identity, and the AAD client ID otherwise. It returns an empty
+// string when the config names none, for example for the system-assigned identity of the node. It does not handle
+// federated workload identity, which the webhook sets up for workload pods and not for the node plugin. On AKS the
+// identity is the kubelet identity.
+func (d *fileSharesResourceProvider) nodeIdentityClientID() string {
+	auth := &d.cloud.Config.AzureAuthConfig
+	if auth.UseManagedIdentityExtension {
+		return auth.UserAssignedIdentityID
+	}
+	return auth.AADClientID
 }
