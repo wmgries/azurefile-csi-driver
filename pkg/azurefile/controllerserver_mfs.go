@@ -65,13 +65,11 @@ func mfsVolumeLockKey(id MFSVolumeID) string {
 	return strings.ToLower(id.String())
 }
 
-// findMFSOwnerTag returns the value of the ownership tag of a file share, and whether the file share has the tag.
+// findMFSTag returns the value of the tag with this name on a resource, and whether the resource has the tag.
 // The service keeps the case of a tag name, but a tag name is not case sensitive.
-// CreateVolume compares the value with the volume name. DeleteVolume checks only that the tag exists, because a
-// handle has no volume name.
-func findMFSOwnerTag(tags map[string]*string) (string, bool) {
+func findMFSTag(tags map[string]*string, name string) (string, bool) {
 	for key, value := range tags {
-		if strings.EqualFold(key, mfsVolumeNameTag) {
+		if strings.EqualFold(key, name) {
 			return ptr.Deref(value, ""), true
 		}
 	}
@@ -128,7 +126,7 @@ func checkExistingMFSFileShare(share *armfileshares.FileShare, id MFSVolumeID, o
 	// when that file share failed.
 	// Differs from classic: only a file share that the driver created for this volume is used. Classic uses any
 	// existing file share that is large enough. Two volumes on one file share would have the same handle.
-	if owner, _ := findMFSOwnerTag(share.Tags); owner != volName {
+	if owner, _ := findMFSTag(share.Tags, mfsVolumeNameTag); owner != volName {
 		return false, status.Errorf(codes.AlreadyExists, "file share %s already exists and belongs to another volume: %s supports one volume for each file share, use a different shareName, or include ${pvc.metadata.name} in shareName", id, microsoftFileShares)
 	}
 
@@ -183,7 +181,7 @@ func newMFSFileShare(opts *mfsCreateOptions, volName string) armfileshares.FileS
 	for key, value := range opts.Tags {
 		tags[key] = to.Ptr(value)
 	}
-	tags[consts.CreatedByTag] = to.Ptr("azure")
+	tags[consts.CreatedByTag] = to.Ptr(mfsCreatedByValue)
 	tags[mfsVolumeNameTag] = to.Ptr(volName)
 
 	encryptionInTransit := armfileshares.EncryptionInTransitRequiredDisabled
@@ -406,7 +404,7 @@ func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, cli
 
 	// Differs from classic: only a file share with the ownership tag is deleted. Classic deletes the file share
 	// with no check. A handle has no volume name, so only the tag key counts.
-	if _, found := findMFSOwnerTag(share.Tags); !found {
+	if _, found := findMFSTag(share.Tags, mfsVolumeNameTag); !found {
 		return status.Errorf(codes.FailedPrecondition, "file share %s was not created by the driver for a PersistentVolume, so the driver does not delete it: set the reclaim policy of the PersistentVolume to Retain, or delete the file share", id)
 	}
 

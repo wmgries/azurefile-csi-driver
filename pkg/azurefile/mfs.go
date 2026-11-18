@@ -33,6 +33,9 @@ const (
 	// Do not change the key. The driver tells its own file shares from the others by this key.
 	mfsVolumeNameTag = "k8s-azure-csi-volume-name"
 
+	// mfsCreatedByValue is the value of the created-by tag on every resource that the driver creates in Azure.
+	mfsCreatedByValue = "azure"
+
 	mfsFileSharesType         = "fileShares"
 	mfsFileShareSnapshotsType = "fileShareSnapshots"
 )
