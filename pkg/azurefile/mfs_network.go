@@ -27,6 +27,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v9"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/privatedns/armprivatedns"
 	"google.golang.org/grpc/codes"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
@@ -34,6 +35,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/privateendpointclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
+	"sigs.k8s.io/cloud-provider-azure/pkg/provider/storage"
 )
 
 // Differs from classic: the private endpoint code for file shares of Microsoft.FileShares is in the driver. Classic has
@@ -257,6 +259,148 @@ func (d *fileSharesResourceProvider) deleteMFSPrivateEndpoint(ctx context.Contex
 			}
 			return newMFSNetworkError(err, "delete", what, id)
 		}
+	}
+	return nil
+}
+
+const (
+	// mfsPrivateDNSZonePrefix comes before the storage endpoint suffix of the cloud in the name of the private DNS zone.
+	// Classic builds the same name from "privatelink", the storage type file, and the suffix.
+	mfsPrivateDNSZonePrefix = "privatelink.file."
+	// mfsVNetLinkSuffix comes after the VNet name in the default name of the VNet link, as for classic.
+	mfsVNetLinkSuffix = "-vnetlink"
+)
+
+// mfsPrivateDNS says where the private DNS zone and the VNet link of a file share are.
+type mfsPrivateDNS struct {
+	zoneResourceGroup string
+	zoneName          string
+	linkName          string
+	vnetID            string
+}
+
+// mfsNetwork says where the network resources of the private endpoint of a file share are: the VNet, and the private
+// DNS zone and the VNet link. CreateVolume resolves it once, so that every step uses the same values.
+type mfsNetwork struct {
+	vnetResourceGroup string
+	vnetName          string
+	dns               mfsPrivateDNS
+}
+
+// resolveMFSNetwork returns the network resources of the private endpoint of a file share, with the defaults of
+// classic. The VNet and its resource group come from the StorageClass, else from the cloud config. The zone is in the
+// resource group of the VNet, unless the StorageClass sets privateDNSZoneResourceGroup.
+func (d *fileSharesResourceProvider) resolveMFSNetwork(opts *mfsCreateOptions) *mfsNetwork {
+	vnetResourceGroup := opts.VNetResourceGroup
+	if vnetResourceGroup == "" {
+		vnetResourceGroup = d.getMFSDefaultVNetResourceGroup()
+	}
+	vnetName := opts.VNetName
+	if vnetName == "" {
+		vnetName = d.cloud.VnetName
+	}
+	zoneResourceGroup := opts.PrivateDNSZoneResourceGroup
+	if zoneResourceGroup == "" {
+		zoneResourceGroup = vnetResourceGroup
+	}
+	linkName := opts.VNetLinkName
+	if linkName == "" {
+		linkName = vnetName + mfsVNetLinkSuffix
+	}
+	return &mfsNetwork{
+		vnetResourceGroup: vnetResourceGroup,
+		vnetName:          vnetName,
+		dns: mfsPrivateDNS{
+			zoneResourceGroup: zoneResourceGroup,
+			zoneName:          mfsPrivateDNSZonePrefix + d.getStorageEndPointSuffix(),
+			linkName:          linkName,
+			// Differs from classic: the ID has the subscription of the network resources, which is the subscription of the
+			// client that creates the link. Classic uses the subscription of the cluster, so with a
+			// networkResourceSubscriptionID in the cloud config its link names a VNet that is not in that subscription.
+			vnetID: fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/virtualNetworks/%s",
+				d.getMFSNetworkSubscriptionID(), vnetResourceGroup, vnetName),
+		},
+	}
+}
+
+// ensureMFSPrivateDNS creates the private DNS zone, and then the VNet link, for the private endpoint of a file share.
+// A zone or a link that exists is used as it is, as in classic. The driver does not check the VNet of a link that has
+// the name. CreateVolume will call this before it creates the file share, as classic does before it creates a storage
+// account, so that a missing permission on the DNS resource group fails the call before the file share exists. The
+// driver never deletes the zone or the link, because other volumes, and classic volumes, use them.
+//
+// Differs from classic: the create is the create-only Create of the azclient, which sends If-None-Match: *. Classic calls
+// CreateOrUpdate, an unconditional PUT, which can update a zone or a link that another request created after our read.
+// With the header, the create of a resource that exists fails with PreconditionFailed.
+func (d *fileSharesResourceProvider) ensureMFSPrivateDNS(ctx context.Context, network *mfsNetwork, id MFSVolumeID) error {
+	factory, err := d.getMFSNetworkClientFactory()
+	if err != nil {
+		return newMFSStatusError(codes.Internal, fmt.Sprintf("failed to get network client: %v", err), id.String(), "")
+	}
+	dns := network.dns
+
+	zone := fmt.Sprintf("private DNS zone %s in resource group %s", dns.zoneName, dns.zoneResourceGroup)
+	zoneClient := factory.GetPrivateZoneClient()
+	if err := ensureMFSNetworkResource(id, zone,
+		func() error {
+			_, err := zoneClient.Get(ctx, dns.zoneResourceGroup, dns.zoneName)
+			return err
+		},
+		func() error {
+			_, err := zoneClient.Create(ctx, dns.zoneResourceGroup, dns.zoneName,
+				armprivatedns.PrivateZone{Location: ptr.To(storage.LocationGlobal)})
+			return err
+		}); err != nil {
+		return err
+	}
+
+	link := fmt.Sprintf("virtual network link %s of the %s", dns.linkName, zone)
+	linkClient := factory.GetVirtualNetworkLinkClient()
+	return ensureMFSNetworkResource(id, link,
+		func() error {
+			_, err := linkClient.Get(ctx, dns.zoneResourceGroup, dns.zoneName, dns.linkName)
+			return err
+		},
+		func() error {
+			_, err := linkClient.Create(ctx, dns.zoneResourceGroup, dns.zoneName, dns.linkName, armprivatedns.VirtualNetworkLink{
+				Location: ptr.To(storage.LocationGlobal),
+				Properties: &armprivatedns.VirtualNetworkLinkProperties{
+					VirtualNetwork:      &armprivatedns.SubResource{ID: ptr.To(dns.vnetID)},
+					RegistrationEnabled: ptr.To(false),
+				},
+			})
+			return err
+		})
+}
+
+// ensureMFSNetworkResource creates a network resource that other volumes share, when a read says it does not exist.
+// resource says which one, for the messages.
+//
+// Differs from classic: a read error means "not found" when its HTTP status is 404. Classic looks for the text NotFound
+// in the error, which also matches a 403 for a resource group that has NotFound in its name.
+//
+// Differs from classic: a failed create is not an error when a read finds the resource afterwards. Another CreateVolume
+// can create the resource between our read and our create, and the create then fails with PreconditionFailed, or with
+// 409 while the other create still runs. The create can also fail with 404 after it created the resource, because the
+// SDK reads the resource when the operation succeeds, and that read can miss it. Classic accepts only an "exists
+// already" error of the zone create, and no error of the link create. That error came from the If-None-Match header
+// that the older clients of classic sent, and the azclient clients that classic uses send none, so the service does not
+// return it for a zone that exists, and the accept path of classic is not reached.
+func ensureMFSNetworkResource(id MFSVolumeID, resource string, get, create func() error) error {
+	err := get()
+	if err == nil {
+		return nil
+	}
+	if !isMFSNotFound(err) {
+		return newMFSNetworkError(err, "get", resource, id)
+	}
+	klog.V(2).Infof("create %s", resource)
+	if err := create(); err != nil {
+		if get() == nil {
+			klog.V(2).Infof("%s exists after its create failed with: %v", resource, err)
+			return nil
+		}
+		return newMFSNetworkError(err, "create", resource, id)
 	}
 	return nil
 }
