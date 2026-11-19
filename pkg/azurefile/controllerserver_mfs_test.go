@@ -40,6 +40,7 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpclient/mock_filesharesrpclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/mock_azclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/policy/retryrepectthrottled"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/privateendpointclient/mock_privateendpointclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/subnetclient/mock_subnetclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/storage"
@@ -68,6 +69,11 @@ var _ = ginkgo.DescribeTable("Microsoft.FileShares client helpers",
 		return err
 	}, "failed to get file share client for subscription sub: no client"),
 )
+
+var _ = ginkgo.It("Microsoft.FileShares private endpoint client without a network client factory returns an error and does not panic", func() {
+	_, err := (&fileSharesResourceProvider{NewFakeDriver()}).getMFSPrivateEndpointClient()
+	gomega.Expect(err).To(gomega.MatchError("cloud or NetworkClientFactory is nil"))
+})
 
 // withSortedSubnets returns a copy of the file share with its allowed subnets in order. The allowed subnets are a
 // set, so a test compares them in the same order.
@@ -745,11 +751,49 @@ var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
 	var ctrl *gomock.Controller
 	var d *Driver
 	var computeClientFactory *mock_azclient.MockClientFactory
+	var networkClientFactory *mock_azclient.MockClientFactory
 	var shareClient *mock_filesharesrpclient.MockInterface
+	var endpointClient *mock_privateendpointclient.MockInterface
+
+	// The names of the private endpoint of the share in the handle: the one of a name that the driver generated, and the
+	// hashed one. The hashed name was computed outside the driver, from the lowercase resource ID of the file share.
+	const (
+		generatedEndpoint = "pvc-1234-pe"
+		hashedEndpoint    = "pvc-1234-9bb13a5031e9e991-pe"
+	)
+	// endpointID is the resource ID of a private endpoint. The network subscription of the cloud config is cloud-sub.
+	endpointID := func(subscription, resourceGroup, name string) string {
+		return "/subscriptions/" + subscription + "/resourceGroups/" + resourceGroup + "/providers/Microsoft.Network/privateEndpoints/" + name
+	}
+	// shareWith returns a file share with the ownership tag and a connection to each private endpoint.
+	shareWith := func(endpointIDs ...string) *armfileshares.FileShare {
+		share := &armfileshares.FileShare{Tags: ownershipTags(), Properties: &armfileshares.FileShareProperties{}}
+		for _, id := range endpointIDs {
+			share.Properties.PrivateEndpointConnections = append(share.Properties.PrivateEndpointConnections,
+				&armfileshares.PrivateEndpointConnection{Properties: &armfileshares.PrivateEndpointConnectionProperties{
+					PrivateEndpoint: &armfileshares.PrivateEndpoint{ID: to.Ptr(id)},
+				}})
+		}
+		return share
+	}
+	// ownedEndpoint returns a private endpoint that the driver created for the file share in the handle.
+	ownedEndpoint := func() *armnetwork.PrivateEndpoint {
+		return &armnetwork.PrivateEndpoint{
+			Tags: map[string]*string{consts.CreatedByTag: to.Ptr("azure")},
+			Properties: &armnetwork.PrivateEndpointProperties{PrivateLinkServiceConnections: []*armnetwork.PrivateLinkServiceConnection{
+				{Properties: &armnetwork.PrivateLinkServiceConnectionProperties{PrivateLinkServiceID: to.Ptr(handle)}},
+			}},
+		}
+	}
 
 	// expectClient expects one request for the client of the subscription in the handle.
 	expectClient := func() {
 		computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(shareClient, nil)
+	}
+	// expectEndpointClient expects one request for the private endpoint client. A call with no private endpoint to
+	// look for fails the test, because the mock has no other expectation.
+	expectEndpointClient := func() {
+		networkClientFactory.EXPECT().GetPrivateEndpointClient().Return(endpointClient)
 	}
 	// expectHandleUnlocked fails when a call left the lock of the volume ID held, because a retry would then get Aborted.
 	expectHandleUnlocked := func() {
@@ -763,12 +807,15 @@ var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
 	ginkgo.BeforeEach(func() {
 		ctrl = gomock.NewController(ginkgo.GinkgoT())
 		shareClient = mock_filesharesrpclient.NewMockInterface(ctrl)
+		endpointClient = mock_privateendpointclient.NewMockInterface(ctrl)
 		computeClientFactory = mock_azclient.NewMockClientFactory(ctrl)
+		networkClientFactory = mock_azclient.NewMockClientFactory(ctrl)
 		d = NewFakeDriver()
 		d.enableMicrosoftFileShares = true
-		d.cloud = &storage.AccountRepo{ComputeClientFactory: computeClientFactory}
+		d.cloud = &storage.AccountRepo{ComputeClientFactory: computeClientFactory, NetworkClientFactory: networkClientFactory}
 		d.cloud.SubscriptionID = "cloud-sub"
 		d.cloud.ResourceGroup = "cloud-rg"
+		d.cloud.VnetResourceGroup = "vnet-rg"
 	})
 	ginkgo.AfterEach(func() {
 		ctrl.Finish()
@@ -784,6 +831,195 @@ var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
 		resp, err := deleteVolume(ctx, handle)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(resp).To(gomega.Equal(&csi.DeleteVolumeResponse{}))
+		expectHandleUnlocked()
+	})
+
+	// The private endpoint is in a resource group other than the default VNet resource group, and the file share
+	// connects to it, so the connection finds it in either form of its name.
+	ginkgo.DescribeTable("deletes the private endpoint that the file share connects to, and then the file share",
+		func(ctx context.Context, name string) {
+			expectClient()
+			expectEndpointClient()
+			gomock.InOrder(
+				shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(shareWith(endpointID("cloud-sub", "other-vnet-rg", name)), nil),
+				endpointClient.EXPECT().Get(gomock.Any(), "other-vnet-rg", name, nil).Return(ownedEndpoint(), nil),
+				endpointClient.EXPECT().Delete(gomock.Any(), "other-vnet-rg", name).Return(nil),
+				shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(nil),
+			)
+
+			resp, err := deleteVolume(ctx, handle)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(&csi.DeleteVolumeResponse{}))
+			expectHandleUnlocked()
+		},
+		ginkgo.Entry("with a name that the driver generated", generatedEndpoint),
+		ginkgo.Entry("with a name that the StorageClass set", hashedEndpoint),
+	)
+
+	// The mock has no Delete expectation for the private endpoint, so a call to it fails the test. The service refuses
+	// to delete a file share that a private endpoint connects to, and the customer must delete that private endpoint.
+	ginkgo.DescribeTable("does not delete a private endpoint that the driver did not create, and still deletes the file share",
+		func(ctx context.Context, endpoint *armnetwork.PrivateEndpoint, shareDeleteErr error, wantCode codes.Code) {
+			expectClient()
+			expectEndpointClient()
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(shareWith(endpointID("cloud-sub", "vnet-rg", generatedEndpoint)), nil)
+			endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", generatedEndpoint, nil).Return(endpoint, nil)
+			shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(shareDeleteErr)
+
+			_, err := deleteVolume(ctx, handle)
+			gomega.Expect(status.Code(err)).To(gomega.Equal(wantCode))
+			expectHandleUnlocked()
+		},
+		ginkgo.Entry("it connects to another file share", func() *armnetwork.PrivateEndpoint {
+			endpoint := ownedEndpoint()
+			endpoint.Properties.PrivateLinkServiceConnections[0].Properties.PrivateLinkServiceID = to.Ptr(strings.Replace(handle, "pvc-1234", "other-share", 1))
+			return endpoint
+		}(), nil, codes.OK),
+		ginkgo.Entry("it has no created-by tag, so a customer created it", func() *armnetwork.PrivateEndpoint {
+			endpoint := ownedEndpoint()
+			endpoint.Tags = nil
+			return endpoint
+		}(), newTestARMError(http.StatusConflict, "-2131750906", "Can be deleted only if there are no private endpoint connections in this file share."), codes.FailedPrecondition),
+	)
+
+	// The mock has no private endpoint call and no expectation for the private endpoint client, so a call fails the test.
+	ginkgo.DescribeTable("makes no private endpoint call when no connection is a private endpoint of the driver, and deletes the file share",
+		func(ctx context.Context, share *armfileshares.FileShare) {
+			expectClient()
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil)
+			shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(nil)
+
+			_, err := deleteVolume(ctx, handle)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			expectHandleUnlocked()
+		},
+		ginkgo.Entry("the file share has no connection, as one that an earlier release created", shareWith()),
+		ginkgo.Entry("the connection names a private endpoint with another name", shareWith(endpointID("cloud-sub", "vnet-rg", "customer-endpoint"))),
+		ginkgo.Entry("the private endpoint with the name of the driver is in another subscription", shareWith(endpointID("other-sub", "vnet-rg", generatedEndpoint))),
+	)
+
+	// The network subscription of the cloud config is not the one of the cluster, so the private endpoint of the driver is
+	// in it, and a private endpoint with the same name in the subscription of the cluster is not the driver's.
+	ginkgo.It("compares the subscription of a private endpoint with the network subscription of the cloud config", func(ctx context.Context) {
+		d.cloud.NetworkResourceSubscriptionID = "network-sub"
+		expectClient()
+		expectEndpointClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(shareWith(
+			endpointID("cloud-sub", "vnet-rg", generatedEndpoint), endpointID("network-sub", "vnet-rg", hashedEndpoint)), nil)
+		endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", hashedEndpoint, nil).Return(ownedEndpoint(), nil)
+		endpointClient.EXPECT().Delete(gomock.Any(), "vnet-rg", hashedEndpoint).Return(nil)
+		shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(nil)
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		expectHandleUnlocked()
+	})
+
+	// The case of the subscription in the cloud config can differ from the case in the ID that ARM returns, and ARM can
+	// change the case of a name. Neither is a reason to leave the private endpoint, and then fail to delete the file share.
+	ginkgo.It("finds the private endpoint when the case of its resource ID differs from the cloud config and from its name", func(ctx context.Context) {
+		d.cloud.SubscriptionID = "CLOUD-SUB"
+		upperName := strings.ToUpper(generatedEndpoint)
+		expectClient()
+		expectEndpointClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(shareWith(endpointID("cloud-sub", "vnet-rg", upperName)), nil)
+		endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", upperName, nil).Return(ownedEndpoint(), nil)
+		endpointClient.EXPECT().Delete(gomock.Any(), "vnet-rg", upperName).Return(nil)
+		shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(nil)
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		expectHandleUnlocked()
+	})
+
+	// The file share is not the driver's, so the driver changes nothing: the file share and any private endpoint stay.
+	// The mock has no expectation for the private endpoint client, so a call to it fails the test.
+	ginkgo.It("does not touch the private endpoint of a file share that has no ownership tag", func(ctx context.Context) {
+		share := shareWith(endpointID("cloud-sub", "vnet-rg", generatedEndpoint))
+		share.Tags = nil
+		expectClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil)
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.FailedPrecondition))
+		expectHandleUnlocked()
+	})
+
+	// A missing permission to read private endpoints is the likely cause. The file share stays, so a retry can finish. The
+	// file share has a connection, so a private endpoint exists, and the denial must reach the caller. For a file share
+	// that does not exist, see the next table.
+	// The error code decides before the status does, so a 404 with AuthorizationFailed is a denial, and not a private
+	// endpoint that is gone. The mock has no Delete for the file share, so a call to it fails the test.
+	ginkgo.DescribeTable("returns the error and does not delete the file share when the private endpoint cannot be read",
+		func(ctx context.Context, share *armfileshares.FileShare, httpStatus int) {
+			expectClient()
+			expectEndpointClient()
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil)
+			endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", generatedEndpoint, nil).Return(nil,
+				newTestARMError(httpStatus, "AuthorizationFailed", "The client does not have authorization to read the private endpoint."))
+
+			_, err := deleteVolume(ctx, handle)
+			gomega.Expect(err).To(gomega.Equal(status.Error(codes.PermissionDenied,
+				"could not get private endpoint "+generatedEndpoint+" in resource group vnet-rg: The client does not have authorization to read the private endpoint. File share "+handle+". "+permissionDeniedHint)))
+			expectHandleUnlocked()
+		},
+		ginkgo.Entry("the file share has a connection", shareWith(endpointID("cloud-sub", "vnet-rg", generatedEndpoint)), http.StatusForbidden),
+		ginkgo.Entry("the file share has a connection, and the read returns 404", shareWith(endpointID("cloud-sub", "vnet-rg", generatedEndpoint)), http.StatusNotFound),
+	)
+
+	// With no file share there are no connections, and nothing says that a private endpoint exists. A controller that
+	// never created one can lack the permission to read private endpoints, because the create reads them first, and the
+	// delete of a volume with a service endpoint would then fail on every retry, for example after a delete that ended
+	// in Azure and timed out in the RPC. The call counts the denied read as nothing to delete. The mock has no Delete for
+	// the private endpoint and none for the file share, so a call to either fails the test. Every candidate is in the
+	// default VNet resource group, so the first denial ends the search and the mocks have no read for the second name.
+	ginkgo.DescribeTable("finishes when the file share does not exist and the read of the private endpoint is denied",
+		func(ctx context.Context, httpStatus int, code string) {
+			expectClient()
+			expectEndpointClient()
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(nil, notFound)
+			endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", generatedEndpoint, nil).Return(nil,
+				newTestARMError(httpStatus, code, "The client does not have authorization to read the private endpoint."))
+
+			resp, err := deleteVolume(ctx, handle)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(&csi.DeleteVolumeResponse{}))
+			expectHandleUnlocked()
+		},
+		ginkgo.Entry("403 with the code of a missing permission", http.StatusForbidden, "AuthorizationFailed"),
+		ginkgo.Entry("403 with another code", http.StatusForbidden, "Forbidden"),
+		ginkgo.Entry("404 with the code of a missing permission", http.StatusNotFound, "AuthorizationFailed"),
+	)
+
+	// Only a denied read is tolerated. Any other error says nothing about whether a private endpoint exists, so the call
+	// returns it, and a retry looks again. The first read stops the call, so the mocks have no second read.
+	ginkgo.It("returns the error when the file share does not exist and the read of the private endpoint fails for another reason", func(ctx context.Context) {
+		expectClient()
+		expectEndpointClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(nil, notFound)
+		endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", generatedEndpoint, nil).Return(nil,
+			newTestARMError(http.StatusInternalServerError, "InternalServerError", "Something went wrong."))
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal,
+			"could not get private endpoint "+generatedEndpoint+" in resource group vnet-rg: Something went wrong. File share "+handle+".")))
+		expectHandleUnlocked()
+	})
+
+	// The private endpoint was read, so it exists, and a denied delete is returned: the tolerance covers the read only.
+	ginkgo.It("returns the error when the file share does not exist and the delete of the private endpoint is denied", func(ctx context.Context) {
+		expectClient()
+		expectEndpointClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(nil, notFound)
+		gomock.InOrder(
+			endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", generatedEndpoint, nil).Return(ownedEndpoint(), nil),
+			endpointClient.EXPECT().Delete(gomock.Any(), "vnet-rg", generatedEndpoint).Return(
+				newTestARMError(http.StatusForbidden, "AuthorizationFailed", "The client does not have authorization to delete the private endpoint.")),
+		)
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.PermissionDenied,
+			"could not delete private endpoint "+generatedEndpoint+" in resource group vnet-rg: The client does not have authorization to delete the private endpoint. File share "+handle+". "+permissionDeniedHint)))
 		expectHandleUnlocked()
 	})
 
@@ -818,13 +1054,182 @@ var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
 		ginkgo.Entry("a tag name that starts with the name of the ownership tag", map[string]*string{mfsVolumeNameTag + "-2": to.Ptr("pvc-1234")}),
 	)
 
-	ginkgo.It("returns success when the file share does not exist, and calls no delete", func(ctx context.Context) {
-		expectClient()
-		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(nil, notFound)
+	// The file share can have been deleted outside the driver, and its private endpoint is then still there. There are no
+	// connections to read, so the driver looks for both names in the default VNet resource group. The mock has no
+	// Delete expectation for the file share, so a call to it fails the test. The private endpoint of a customer can have
+	// the other name. The driver does not delete it, and still deletes the private endpoint that it created.
+	ginkgo.DescribeTable("deletes the private endpoint of the driver, when the file share does not exist",
+		func(ctx context.Context, name string, customerEndpoint *armnetwork.PrivateEndpoint) {
+			expectClient()
+			expectEndpointClient()
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(nil, notFound)
+			for _, candidate := range []string{generatedEndpoint, hashedEndpoint} {
+				switch {
+				case candidate == name:
+					endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", candidate, nil).Return(ownedEndpoint(), nil)
+					endpointClient.EXPECT().Delete(gomock.Any(), "vnet-rg", candidate).Return(nil)
+				case customerEndpoint != nil:
+					endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", candidate, nil).Return(customerEndpoint, nil)
+				default:
+					endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", candidate, nil).Return(nil, notFound)
+				}
+			}
 
-		resp, err := deleteVolume(ctx, handle)
+			resp, err := deleteVolume(ctx, handle)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(&csi.DeleteVolumeResponse{}))
+			expectHandleUnlocked()
+		},
+		ginkgo.Entry("with a name that the driver generated", generatedEndpoint, nil),
+		ginkgo.Entry("with a name that the StorageClass set", hashedEndpoint, nil),
+		ginkgo.Entry("with a name that the StorageClass set, next to the private endpoint of a customer with the generated name", hashedEndpoint, func() *armnetwork.PrivateEndpoint {
+			endpoint := ownedEndpoint()
+			endpoint.Tags = nil
+			return endpoint
+		}()),
+	)
+
+	ginkgo.It("looks in the resource group of the cluster when the cloud config has no VNet resource group", func(ctx context.Context) {
+		d.cloud.VnetResourceGroup = ""
+		expectClient()
+		expectEndpointClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(nil, notFound)
+		endpointClient.EXPECT().Get(gomock.Any(), "cloud-rg", generatedEndpoint, nil).Return(nil, notFound)
+		endpointClient.EXPECT().Get(gomock.Any(), "cloud-rg", hashedEndpoint, nil).Return(nil, notFound)
+
+		_, err := deleteVolume(ctx, handle)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
-		gomega.Expect(resp).To(gomega.Equal(&csi.DeleteVolumeResponse{}))
+		expectHandleUnlocked()
+	})
+
+	// The file share is not deleted while the private endpoint stays, so a retry has the connection to find it again.
+	ginkgo.It("returns the error and does not delete the file share when the private endpoint delete fails, and a retry finishes", func(ctx context.Context) {
+		name := generatedEndpoint
+		share := shareWith(endpointID("cloud-sub", "vnet-rg", name))
+		expectClient()
+		expectEndpointClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil)
+		endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", name, nil).Return(ownedEndpoint(), nil)
+		endpointClient.EXPECT().Delete(gomock.Any(), "vnet-rg", name).Return(
+			newTestARMError(http.StatusForbidden, "AuthorizationFailed", "The client does not have authorization to delete the private endpoint."))
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.PermissionDenied,
+			"could not delete private endpoint "+name+" in resource group vnet-rg: The client does not have authorization to delete the private endpoint. File share "+handle+". "+permissionDeniedHint)))
+		expectHandleUnlocked()
+
+		expectClient()
+		expectEndpointClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil)
+		endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", name, nil).Return(ownedEndpoint(), nil)
+		endpointClient.EXPECT().Delete(gomock.Any(), "vnet-rg", name).Return(nil)
+		shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(nil)
+
+		_, err = deleteVolume(ctx, handle)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		expectHandleUnlocked()
+	})
+
+	// The retry reads a file share that has no connection, because the private endpoint is gone. The service can still
+	// report the connection for a short time after the private endpoint delete, and then refuses the file share delete,
+	// which the driver maps to FailedPrecondition. The retry finishes once the connection is gone.
+	ginkgo.It("returns the error when the file share delete fails after the private endpoint delete, and a retry finishes", func(ctx context.Context) {
+		name := generatedEndpoint
+		expectClient()
+		expectEndpointClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(shareWith(endpointID("cloud-sub", "vnet-rg", name)), nil)
+		endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", name, nil).Return(ownedEndpoint(), nil)
+		endpointClient.EXPECT().Delete(gomock.Any(), "vnet-rg", name).Return(nil)
+		shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(
+			newTestARMError(http.StatusConflict, "-2131750906", "Can be deleted only if there are no private endpoint connections in this file share."))
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.FailedPrecondition))
+		expectHandleUnlocked()
+
+		expectClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(shareWith(), nil)
+		shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(nil)
+
+		_, err = deleteVolume(ctx, handle)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		expectHandleUnlocked()
+	})
+
+	// ARM can return 404 for the status poll of the delete, and the client returns it as the error of the delete, so it
+	// does not show that the private endpoint is gone. A read of the private endpoint decides. The 404 of the delete has
+	// another code than the 404 of a missing resource, so the driver must go by the HTTP status. The mock has no Delete
+	// expectation for the file share when it must stay, so a call to it fails the test.
+	pollNotFound := newTestARMError(http.StatusNotFound, "NotFound", "Operation op-123 was not found.")
+	pollNotFoundError := func(name string) error {
+		return status.Error(codes.Internal, "could not delete private endpoint "+name+" in resource group other-vnet-rg: Operation op-123 was not found. File share "+handle+".")
+	}
+	ginkgo.DescribeTable("reads the private endpoint again when its delete returns 404",
+		func(ctx context.Context, confirm *armnetwork.PrivateEndpoint, confirmErr error, wantDeleted bool) {
+			expectClient()
+			expectEndpointClient()
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(shareWith(endpointID("cloud-sub", "other-vnet-rg", generatedEndpoint)), nil)
+			gomock.InOrder(
+				endpointClient.EXPECT().Get(gomock.Any(), "other-vnet-rg", generatedEndpoint, nil).Return(ownedEndpoint(), nil),
+				endpointClient.EXPECT().Delete(gomock.Any(), "other-vnet-rg", generatedEndpoint).Return(pollNotFound),
+				endpointClient.EXPECT().Get(gomock.Any(), "other-vnet-rg", generatedEndpoint, nil).Return(confirm, confirmErr),
+			)
+			if wantDeleted {
+				shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(nil)
+			}
+
+			_, err := deleteVolume(ctx, handle)
+			if wantDeleted {
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			} else {
+				gomega.Expect(err).To(gomega.Equal(pollNotFoundError(generatedEndpoint)))
+			}
+			expectHandleUnlocked()
+		},
+		ginkgo.Entry("it is gone, so the file share delete follows in the same call", nil, notFound, true),
+		ginkgo.Entry("the read fails, so it cannot be confirmed", nil,
+			newTestARMError(http.StatusForbidden, "AuthorizationFailed", "The client does not have authorization to read the private endpoint."), false),
+		// A denial with the status 404 is not a private endpoint that is gone.
+		ginkgo.Entry("the read returns 404 with AuthorizationFailed, so it is not confirmed", nil,
+			newTestARMError(http.StatusNotFound, "AuthorizationFailed", "The client does not have authorization to read the private endpoint."), false),
+	)
+
+	// The delete itself is denied with the status 404. That is the error of the delete, with no confirming read, and the
+	// file share stays. The mock has no second read and no Delete expectation for the file share.
+	ginkgo.It("returns the denial when the private endpoint delete returns 404 with AuthorizationFailed, without a confirming read", func(ctx context.Context) {
+		expectClient()
+		expectEndpointClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(shareWith(endpointID("cloud-sub", "other-vnet-rg", generatedEndpoint)), nil)
+		gomock.InOrder(
+			endpointClient.EXPECT().Get(gomock.Any(), "other-vnet-rg", generatedEndpoint, nil).Return(ownedEndpoint(), nil),
+			endpointClient.EXPECT().Delete(gomock.Any(), "other-vnet-rg", generatedEndpoint).Return(
+				newTestARMError(http.StatusNotFound, "AuthorizationFailed", "The client does not have authorization to delete the private endpoint.")),
+		)
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.PermissionDenied,
+			"could not delete private endpoint "+generatedEndpoint+" in resource group other-vnet-rg: The client does not have authorization to delete the private endpoint. File share "+handle+". "+permissionDeniedHint)))
+		expectHandleUnlocked()
+	})
+
+	// Each private endpoint has its own confirming read. A private endpoint that is gone does not show that the next one
+	// is gone, and the read of the next one uses its own name.
+	ginkgo.It("reads each private endpoint again by its own name, and keeps the file share when one still exists", func(ctx context.Context) {
+		expectClient()
+		expectEndpointClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(shareWith(
+			endpointID("cloud-sub", "other-vnet-rg", generatedEndpoint), endpointID("cloud-sub", "other-vnet-rg", hashedEndpoint)), nil)
+		gomock.InOrder(
+			endpointClient.EXPECT().Get(gomock.Any(), "other-vnet-rg", generatedEndpoint, nil).Return(ownedEndpoint(), nil),
+			endpointClient.EXPECT().Delete(gomock.Any(), "other-vnet-rg", generatedEndpoint).Return(pollNotFound),
+			endpointClient.EXPECT().Get(gomock.Any(), "other-vnet-rg", generatedEndpoint, nil).Return(nil, notFound),
+			endpointClient.EXPECT().Get(gomock.Any(), "other-vnet-rg", hashedEndpoint, nil).Return(ownedEndpoint(), nil),
+			endpointClient.EXPECT().Delete(gomock.Any(), "other-vnet-rg", hashedEndpoint).Return(pollNotFound),
+			endpointClient.EXPECT().Get(gomock.Any(), "other-vnet-rg", hashedEndpoint, nil).Return(ownedEndpoint(), nil),
+		)
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).To(gomega.Equal(pollNotFoundError(hashedEndpoint)))
 		expectHandleUnlocked()
 	})
 

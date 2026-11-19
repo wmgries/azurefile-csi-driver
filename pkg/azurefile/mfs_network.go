@@ -17,14 +17,21 @@ limitations under the License.
 package azurefile
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v9"
+	"google.golang.org/grpc/codes"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/privateendpointclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 )
 
@@ -92,4 +99,153 @@ func isOwnedMFSPrivateEndpoint(pe *armnetwork.PrivateEndpoint, id MFSVolumeID) b
 		}
 	}
 	return false
+}
+
+// getMFSPrivateEndpointClient returns the client for private endpoints in the subscription of the network resources
+// of the cluster. CreateVolume creates the private endpoint in this subscription, so no other subscription has one
+// that the driver created.
+func (d *fileSharesResourceProvider) getMFSPrivateEndpointClient() (privateendpointclient.Interface, error) {
+	if d.cloud == nil || d.cloud.NetworkClientFactory == nil {
+		return nil, fmt.Errorf("cloud or NetworkClientFactory is nil")
+	}
+	return d.cloud.NetworkClientFactory.GetPrivateEndpointClient(), nil
+}
+
+// getMFSNetworkSubscriptionID returns the subscription of the network resources of the cluster, the one that the
+// client of getMFSPrivateEndpointClient uses. It is the compute subscription when the cloud config sets no other.
+func (d *fileSharesResourceProvider) getMFSNetworkSubscriptionID() string {
+	if d.cloud.NetworkResourceSubscriptionID != "" {
+		return d.cloud.NetworkResourceSubscriptionID
+	}
+	return d.cloud.SubscriptionID
+}
+
+// getMFSDefaultVNetResourceGroup returns the resource group where CreateVolume creates the private endpoint when the
+// StorageClass sets no vnetResourceGroup: the one of the cloud config, or the resource group of the cluster.
+func (d *fileSharesResourceProvider) getMFSDefaultVNetResourceGroup() string {
+	if d.cloud.VnetResourceGroup != "" {
+		return d.cloud.VnetResourceGroup
+	}
+	return d.cloud.ResourceGroup
+}
+
+// mfsPrivateEndpointRef is the resource group and the name of a private endpoint that can belong to a file share.
+type mfsPrivateEndpointRef struct {
+	resourceGroup string
+	name          string
+}
+
+// String describes the private endpoint in a message.
+func (e mfsPrivateEndpointRef) String() string {
+	return fmt.Sprintf("private endpoint %s in resource group %s", e.name, e.resourceGroup)
+}
+
+// findMFSPrivateEndpoints returns the private endpoints that can be the ones that the driver created for the file
+// share. DeleteVolume does not know how the name of the file share was made, so it looks for both names of the private
+// endpoint. share is nil when the file share does not exist.
+//
+// With a file share, the connections of the file share give each private endpoint with its resource group, so this
+// finds a private endpoint in any VNet resource group. A connection counts only if it has one of the two names and
+// is in the network subscription, because the client can reach no other subscription.
+//
+// Without a file share there are no connections, so this returns the two names in the default VNet resource group.
+// A private endpoint in another resource group is not found. That needs a file share that someone deleted outside the
+// driver, because the driver deletes the private endpoint before the file share. The design spec asks whether
+// CreateVolume should record the resource group, so that the lookup finds it (question 18).
+func (d *fileSharesResourceProvider) findMFSPrivateEndpoints(id MFSVolumeID, share *armfileshares.FileShare) []mfsPrivateEndpointRef {
+	names := []string{getMFSPrivateEndpointName(id, true)}
+	if hashed := getMFSPrivateEndpointName(id, false); hashed != names[0] {
+		names = append(names, hashed)
+	}
+
+	var found []mfsPrivateEndpointRef
+	if share == nil {
+		resourceGroup := d.getMFSDefaultVNetResourceGroup()
+		klog.V(2).Infof("file share(%s) does not exist, so there are no connections, and the driver looks for its private endpoint only in the default VNet resource group %s", id, resourceGroup)
+		for _, name := range names {
+			found = append(found, mfsPrivateEndpointRef{resourceGroup: resourceGroup, name: name})
+		}
+		return found
+	}
+	if share.Properties == nil {
+		return nil
+	}
+
+	networkSubscriptionID := d.getMFSNetworkSubscriptionID()
+	for _, connection := range share.Properties.PrivateEndpointConnections {
+		if connection == nil || connection.Properties == nil || connection.Properties.PrivateEndpoint == nil {
+			continue
+		}
+		privateEndpointID, err := arm.ParseResourceID(ptr.Deref(connection.Properties.PrivateEndpoint.ID, ""))
+		if err != nil || !slices.ContainsFunc(names, func(name string) bool { return strings.EqualFold(name, privateEndpointID.Name) }) {
+			continue
+		}
+		if !strings.EqualFold(privateEndpointID.SubscriptionID, networkSubscriptionID) {
+			klog.V(2).Infof("private endpoint %s of file share(%s) is in another subscription than the network resources of the cluster, so the driver does not delete it", privateEndpointID, id)
+			continue
+		}
+		found = append(found, mfsPrivateEndpointRef{resourceGroup: privateEndpointID.ResourceGroupName, name: privateEndpointID.Name})
+	}
+	return found
+}
+
+// deleteMFSPrivateEndpoint deletes the private endpoint that the driver created for the file share, and waits for the
+// operation. A private endpoint that the read does not find counts as deleted, and so does one that the read does not
+// find after its delete returned not found. When the file share does not exist, a read that the identity is not allowed
+// to make counts as not found too, with a warning, see the loop. A private endpoint that fails the ownership check is
+// not the driver's, so the driver does not change it. The file share delete then fails, if the private endpoint
+// connects to this file share, and the customer must delete the private endpoint. share is nil when the file share does
+// not exist.
+func (d *fileSharesResourceProvider) deleteMFSPrivateEndpoint(ctx context.Context, id MFSVolumeID, share *armfileshares.FileShare) error {
+	endpoints := d.findMFSPrivateEndpoints(id, share)
+	if len(endpoints) == 0 {
+		return nil
+	}
+	client, err := d.getMFSPrivateEndpointClient()
+	if err != nil {
+		return newMFSStatusError(codes.Internal, fmt.Sprintf("failed to get private endpoint client: %v", err), id.String(), "")
+	}
+
+	for _, endpoint := range endpoints {
+		privateEndpoint, err := client.Get(ctx, endpoint.resourceGroup, endpoint.name, nil)
+		if err != nil {
+			if isMFSNotFound(err) {
+				klog.V(2).Infof("%s does not exist, skip deleting", endpoint)
+				continue
+			}
+			// With no file share, nothing says that a private endpoint exists. A controller that never created one can lack
+			// Microsoft.Network/privateEndpoints/read, because the create reads the private endpoint first, and the error
+			// would stop DeleteVolume on every retry, also for a volume with a service endpoint. A file share that has a
+			// connection names a private endpoint, so the denial is returned for it. Without a file share every candidate is
+			// in the default VNet resource group, so one denial is the answer for all of them.
+			if share == nil && isMFSPermissionDeniedError(err) {
+				klog.Warningf("could not read %s, so the driver does not look for a private endpoint of file share(%s), which does not exist: %v", endpoint, id, err)
+				break
+			}
+			return newMFSPrivateEndpointError(err, "get", endpoint, id)
+		}
+		if !isOwnedMFSPrivateEndpoint(privateEndpoint, id) {
+			klog.V(2).Infof("private endpoint %s was not created by the driver for file share(%s), so the driver does not delete it", ptr.Deref(privateEndpoint.ID, endpoint.name), id)
+			continue
+		}
+
+		klog.V(2).Infof("begin to delete %s", endpoint)
+		if err := client.Delete(ctx, endpoint.resourceGroup, endpoint.name); err != nil {
+			// The client waits for the operation, so this 404 can come from the status poll, not the resource. NRP's code
+			// returns 404 for an unknown operation, so it looks possible for private endpoints, but looks
+			// unlikely for MFS itself. A read decides: 404 means deleted, anything else is the delete error.
+			if isMFSNotFound(err) {
+				_, getErr := client.Get(ctx, endpoint.resourceGroup, endpoint.name, nil)
+				if isMFSNotFound(getErr) {
+					klog.V(2).Infof("%s is gone after its delete returned not found", endpoint)
+					continue
+				}
+				if getErr != nil {
+					klog.V(2).Infof("could not confirm that %s is gone after its delete returned not found: %v", endpoint, getErr)
+				}
+			}
+			return newMFSPrivateEndpointError(err, "delete", endpoint, id)
+		}
+	}
+	return nil
 }

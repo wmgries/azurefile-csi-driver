@@ -390,14 +390,17 @@ func (d *fileSharesResourceProvider) deleteVolume(ctx context.Context, req *csi.
 	return &csi.DeleteVolumeResponse{}, nil
 }
 
-// deleteMFSFileShare deletes the file share if the driver created it, and waits for the operation. A file share
-// that does not exist counts as deleted.
+// deleteMFSFileShare deletes the private endpoint of the file share, and then the file share, if the driver created
+// them, and waits for each operation. A file share that does not exist counts as deleted. The private endpoint comes
+// first, because the service refuses to delete a file share that has a private endpoint connection.
 func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, client filesharesrpclient.Interface, id MFSVolumeID) error {
 	share, err := client.Get(ctx, id.ResourceGroup, id.Name)
 	if err != nil {
 		if isMFSNotFound(err) {
 			klog.V(2).Infof("file share(%s) does not exist, skip deleting", id)
-			return nil
+			// The file share can have been deleted outside the driver, and its private endpoint is then still there,
+			// so the private endpoint is still looked for.
+			return d.deleteMFSPrivateEndpoint(ctx, id, nil)
 		}
 		return toMFSStatusError(err, id.String())
 	}
@@ -406,6 +409,12 @@ func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, cli
 	// with no check. A handle has no volume name, so only the tag key counts.
 	if _, found := findMFSTag(share.Tags, mfsVolumeNameTag); !found {
 		return status.Errorf(codes.FailedPrecondition, "file share %s was not created by the driver for a PersistentVolume, so the driver does not delete it: set the reclaim policy of the PersistentVolume to Retain, or delete the file share", id)
+	}
+
+	// Differs from classic: the private endpoint of the file share is deleted with the file share. Classic never
+	// deletes a private endpoint, because one private endpoint serves every file share of a storage account.
+	if err := d.deleteMFSPrivateEndpoint(ctx, id, share); err != nil {
+		return err
 	}
 
 	klog.V(2).Infof("begin to delete file share(%s)", id)

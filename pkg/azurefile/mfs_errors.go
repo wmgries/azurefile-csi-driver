@@ -109,6 +109,47 @@ func toMFSStatusError(err error, resourceID string) error {
 	return newMFSStatusError(codes.Internal, message, resourceID, "")
 }
 
+// newMFSPrivateEndpointError returns the error of a call on a private endpoint of a file share. The message is the ARM
+// message, which
+// tells the customer what is wrong, and the file share ID, as for the file share errors. The code says what the
+// customer or the sidecar can do about it: PermissionDenied for a missing permission, FailedPrecondition for an Azure
+// Policy or a resource lock, Unavailable for throttling, DeadlineExceeded for a timeout, and Internal for any other
+// error.
+//
+// Differs from classic: classic wraps every error of these calls as Internal with the raw text. For a missing permission,
+// throttling, and a timeout, the codes are the ones that toMFSStatusError gives to a file share.
+func newMFSPrivateEndpointError(err error, action string, endpoint mfsPrivateEndpointRef, id MFSVolumeID) error {
+	message := err.Error()
+	var respErr *azcore.ResponseError
+	if errors.As(err, &respErr) {
+		message = getMFSErrorMessage(respErr)
+	}
+	message = fmt.Sprintf("could not %s %s: %s", action, endpoint, message)
+
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return newMFSStatusError(codes.DeadlineExceeded, message, id.String(), "")
+	case errors.Is(err, retryrepectthrottled.ErrTooManyRequest):
+		return newMFSStatusError(codes.Unavailable, message, id.String(), "")
+	case respErr == nil:
+		return newMFSStatusError(codes.Internal, message, id.String(), "")
+	}
+	if policyOrLock := newMFSPolicyOrLockError(respErr, message, id.String()); policyOrLock != nil {
+		return policyOrLock
+	}
+	switch {
+	case respErr.ErrorCode == armCodeAuthorizationFailed:
+		return newMFSStatusError(codes.PermissionDenied, message, id.String(),
+			"Assign a role that includes the action in the message on that scope.")
+	// A 403 with another code does not say that a role is missing, for example a deny assignment, so it has no hint.
+	case isMFSPermissionDenied(respErr):
+		return newMFSStatusError(codes.PermissionDenied, message, id.String(), "")
+	case respErr.StatusCode == http.StatusTooManyRequests:
+		return newMFSStatusError(codes.Unavailable, message, id.String(), "")
+	}
+	return newMFSStatusError(codes.Internal, message, id.String(), "")
+}
+
 const (
 	mfsPolicyDeniedHint = "An Azure Policy denied the request: change the request to comply with the policy that the message names, or ask the owner of the policy for an exemption."
 	mfsScopeLockedHint  = "A resource lock blocks the change: remove the lock on the scope that the message names, or ask its owner."
@@ -182,6 +223,13 @@ func getMFSErrorMessage(respErr *azcore.ResponseError) string {
 func isMFSPermissionDenied(respErr *azcore.ResponseError) bool {
 	return respErr != nil && respErr.ErrorCode != armCodeRequestDisallowedByPolicy &&
 		(respErr.ErrorCode == armCodeAuthorizationFailed || respErr.StatusCode == http.StatusForbidden)
+}
+
+// isMFSPermissionDeniedError returns true for the error of a call that the identity is not allowed to make, whatever
+// the HTTP status: the code AuthorizationFailed decides, as in isMFSNotFound, so a 404 with that code is a denial too.
+func isMFSPermissionDeniedError(err error) bool {
+	var respErr *azcore.ResponseError
+	return errors.As(err, &respErr) && isMFSPermissionDenied(respErr)
 }
 
 // isMFSNotFound returns true for the ARM error of a resource that does not exist. The error code decides before the

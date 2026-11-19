@@ -74,6 +74,32 @@ func TestIsMFSNotFound(t *testing.T) {
 	}
 }
 
+func TestIsMFSPermissionDeniedError(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "403 with the code of a missing permission", err: newTestARMError(http.StatusForbidden, "AuthorizationFailed", "No permission."), want: true},
+		{name: "403 with another code", err: newTestARMError(http.StatusForbidden, "Forbidden", "Not allowed."), want: true},
+		{name: "404 with the code of a missing permission", err: newTestARMError(http.StatusNotFound, "AuthorizationFailed", "No permission."), want: true},
+		// A policy denial has the status 403, and the customer fixes it with the policy and not with a role.
+		{name: "403 with the code of an Azure Policy denial", err: newTestARMError(http.StatusForbidden, "RequestDisallowedByPolicy", "Denied."), want: false},
+		{name: "404 with the code of an Azure Policy denial", err: newTestARMError(http.StatusNotFound, "RequestDisallowedByPolicy", "Denied."), want: false},
+		{name: "wrapped", err: fmt.Errorf("get failed: %w", newTestARMError(http.StatusForbidden, "AuthorizationFailed", "No permission.")), want: true},
+		{name: "a missing resource", err: newTestARMError(http.StatusNotFound, "ResourceNotFound", "Not found."), want: false},
+		{name: "409", err: newTestARMError(http.StatusConflict, "Conflict", "Conflict."), want: false},
+		{name: "429", err: newTestARMError(http.StatusTooManyRequests, "TooManyRequests", "Slow down."), want: false},
+		{name: "an error that is not from ARM", err: errors.New("authorization failed"), want: false},
+		{name: "no error", err: nil, want: false},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, isMFSPermissionDeniedError(test.err))
+		})
+	}
+}
+
 func TestToMFSStatusError(t *testing.T) {
 	const resourceID = "/subscriptions/s/resourceGroups/r/providers/Microsoft.FileShares/fileShares/f"
 	tests := []struct {
@@ -242,9 +268,51 @@ func TestIsMFSDowngradeNotAllowed(t *testing.T) {
 	}
 }
 
-// The hints after an Azure Policy denial and a resource lock. The tests spell them out, so that a change of the text
-// in the driver fails them.
+// The hints after a missing permission, an Azure Policy denial, and a resource lock. The tests spell them out, so that a
+// change of the text in the driver fails them.
 const (
-	policyHint = "An Azure Policy denied the request: change the request to comply with the policy that the message names, or ask the owner of the policy for an exemption."
-	lockHint   = "A resource lock blocks the change: remove the lock on the scope that the message names, or ask its owner."
+	permissionDeniedHint = "Assign a role that includes the action in the message on that scope."
+	policyHint           = "An Azure Policy denied the request: change the request to comply with the policy that the message names, or ask the owner of the policy for an exemption."
+	lockHint             = "A resource lock blocks the change: remove the lock on the scope that the message names, or ask its owner."
 )
+
+// The code of a network error says what the customer or the sidecar can do. A long running operation that fails has the
+// HTTP status of its status poll, 200, so the error code decides before the status does, and a policy denial has the
+// status 403, so it comes before the check for a missing permission.
+func TestNewMFSPrivateEndpointError(t *testing.T) {
+	id := MFSVolumeID{SubscriptionID: "sub1", ResourceGroup: "rg1", Name: "share1"}
+	tests := []struct {
+		name     string
+		err      error
+		wantCode codes.Code
+		wantText string
+		wantHint string
+	}{
+		{name: "a missing permission", err: newTestARMError(http.StatusForbidden, "AuthorizationFailed", "No permission."), wantCode: codes.PermissionDenied, wantText: "No permission", wantHint: permissionDeniedHint},
+		{name: "a missing permission in an operation, with the status of the poll", err: newTestARMError(http.StatusOK, "AuthorizationFailed", "No permission."), wantCode: codes.PermissionDenied, wantText: "No permission", wantHint: permissionDeniedHint},
+		// A 403 with another code does not say that a role is missing, for example a deny assignment, so it has no hint.
+		{name: "a 403 with another code", err: newTestARMError(http.StatusForbidden, "Forbidden", "Not allowed."), wantCode: codes.PermissionDenied, wantText: "Not allowed"},
+		{name: "an Azure Policy that denies the request, which has the status 403", err: newTestARMError(http.StatusForbidden, "RequestDisallowedByPolicy", "Resource was disallowed by policy."), wantCode: codes.FailedPrecondition, wantText: "Resource was disallowed by policy", wantHint: policyHint},
+		{name: "an Azure Policy that denies an operation", err: newTestARMError(http.StatusOK, "RequestDisallowedByPolicy", "Resource was disallowed by policy."), wantCode: codes.FailedPrecondition, wantText: "Resource was disallowed by policy", wantHint: policyHint},
+		{name: "a resource lock", err: newTestARMError(http.StatusConflict, "ScopeLocked", "The scope is locked."), wantCode: codes.FailedPrecondition, wantText: "The scope is locked", wantHint: lockHint},
+		{name: "a resource lock in an operation", err: newTestARMError(http.StatusOK, "ScopeLocked", "The scope is locked."), wantCode: codes.FailedPrecondition, wantText: "The scope is locked", wantHint: lockHint},
+		// The error code decides before the status does, for a 429 too, and a wrapped error keeps its ARM body and code.
+		{name: "a wrapped resource lock", err: fmt.Errorf("delete failed: %w", newTestARMError(http.StatusConflict, "ScopeLocked", "The scope is locked.")), wantCode: codes.FailedPrecondition, wantText: "The scope is locked", wantHint: lockHint},
+		{name: "a resource lock with the status 429", err: newTestARMError(http.StatusTooManyRequests, "ScopeLocked", "The scope is locked."), wantCode: codes.FailedPrecondition, wantText: "The scope is locked", wantHint: lockHint},
+		{name: "throttling by Azure", err: newTestARMError(http.StatusTooManyRequests, "TooManyRequests", "Slow down."), wantCode: codes.Unavailable, wantText: "Slow down"},
+		{name: "throttling by the client, after its retries", err: fmt.Errorf("get failed: %w", retryrepectthrottled.ErrTooManyRequest), wantCode: codes.Unavailable, wantText: "get failed: " + retryrepectthrottled.ErrTooManyRequest.Error()},
+		{name: "a timeout", err: fmt.Errorf("poll: %w", context.DeadlineExceeded), wantCode: codes.DeadlineExceeded, wantText: "poll: context deadline exceeded"},
+		{name: "a conflict", err: newTestARMError(http.StatusConflict, "Conflict", "Another operation is pending."), wantCode: codes.Internal, wantText: "Another operation is pending"},
+		{name: "a missing resource", err: newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found."), wantCode: codes.Internal, wantText: "The Resource was not found"},
+		{name: "an error that is not from ARM", err: errors.New("boom"), wantCode: codes.Internal, wantText: "boom"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			want := "could not get private endpoint pe in resource group rg: " + test.wantText + ". File share " + id.String() + "."
+			if test.wantHint != "" {
+				want += " " + test.wantHint
+			}
+			assert.Equal(t, status.Error(test.wantCode, want), newMFSPrivateEndpointError(test.err, "get", mfsPrivateEndpointRef{resourceGroup: "rg", name: "pe"}, id))
+		})
+	}
+}
