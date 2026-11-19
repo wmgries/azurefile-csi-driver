@@ -1006,6 +1006,21 @@ var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
 		expectHandleUnlocked()
 	})
 
+	// A policy denial has the status 403 too, and it is not a missing permission, so the call returns it with the hint for a
+	// policy, and does not finish as for a denied read.
+	ginkgo.It("returns the error when the file share does not exist and an Azure Policy denies the read of the private endpoint", func(ctx context.Context) {
+		expectClient()
+		expectEndpointClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(nil, notFound)
+		endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", generatedEndpoint, nil).Return(nil,
+			newTestARMError(http.StatusForbidden, "RequestDisallowedByPolicy", "Resource was disallowed by policy."))
+
+		_, err := deleteVolume(ctx, handle)
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.FailedPrecondition,
+			"could not get private endpoint "+generatedEndpoint+" in resource group vnet-rg: Resource was disallowed by policy. File share "+handle+". "+mfsPolicyDeniedHint)))
+		expectHandleUnlocked()
+	})
+
 	// The private endpoint was read, so it exists, and a denied delete is returned: the tolerance covers the read only.
 	ginkgo.It("returns the error when the file share does not exist and the delete of the private endpoint is denied", func(ctx context.Context) {
 		expectClient()

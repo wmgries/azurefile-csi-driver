@@ -109,8 +109,8 @@ func toMFSStatusError(err error, resourceID string) error {
 	return newMFSStatusError(codes.Internal, message, resourceID, "")
 }
 
-// newMFSPrivateEndpointError returns the error of a call on a private endpoint of a file share. The message is the ARM
-// message, which
+// newMFSNetworkError returns the error of a call on a network resource of a file share, such as a private endpoint.
+// resource says which one, for example "private endpoint x in resource group y". The message is the ARM message, which
 // tells the customer what is wrong, and the file share ID, as for the file share errors. The code says what the
 // customer or the sidecar can do about it: PermissionDenied for a missing permission, FailedPrecondition for an Azure
 // Policy or a resource lock, Unavailable for throttling, DeadlineExceeded for a timeout, and Internal for any other
@@ -118,13 +118,13 @@ func toMFSStatusError(err error, resourceID string) error {
 //
 // Differs from classic: classic wraps every error of these calls as Internal with the raw text. For a missing permission,
 // throttling, and a timeout, the codes are the ones that toMFSStatusError gives to a file share.
-func newMFSPrivateEndpointError(err error, action string, endpoint mfsPrivateEndpointRef, id MFSVolumeID) error {
+func newMFSNetworkError(err error, action, resource string, id MFSVolumeID) error {
 	message := err.Error()
 	var respErr *azcore.ResponseError
 	if errors.As(err, &respErr) {
 		message = getMFSErrorMessage(respErr)
 	}
-	message = fmt.Sprintf("could not %s %s: %s", action, endpoint, message)
+	message = fmt.Sprintf("could not %s %s: %s", action, resource, message)
 
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):

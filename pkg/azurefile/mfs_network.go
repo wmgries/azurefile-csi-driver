@@ -31,6 +31,7 @@ import (
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/privateendpointclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 )
@@ -101,14 +102,23 @@ func isOwnedMFSPrivateEndpoint(pe *armnetwork.PrivateEndpoint, id MFSVolumeID) b
 	return false
 }
 
+// getMFSNetworkClientFactory returns the client factory for the subscription of the network resources of the cluster.
+func (d *fileSharesResourceProvider) getMFSNetworkClientFactory() (azclient.ClientFactory, error) {
+	if d.cloud == nil || d.cloud.NetworkClientFactory == nil {
+		return nil, fmt.Errorf("cloud or NetworkClientFactory is nil")
+	}
+	return d.cloud.NetworkClientFactory, nil
+}
+
 // getMFSPrivateEndpointClient returns the client for private endpoints in the subscription of the network resources
 // of the cluster. CreateVolume creates the private endpoint in this subscription, so no other subscription has one
 // that the driver created.
 func (d *fileSharesResourceProvider) getMFSPrivateEndpointClient() (privateendpointclient.Interface, error) {
-	if d.cloud == nil || d.cloud.NetworkClientFactory == nil {
-		return nil, fmt.Errorf("cloud or NetworkClientFactory is nil")
+	factory, err := d.getMFSNetworkClientFactory()
+	if err != nil {
+		return nil, err
 	}
-	return d.cloud.NetworkClientFactory.GetPrivateEndpointClient(), nil
+	return factory.GetPrivateEndpointClient(), nil
 }
 
 // getMFSNetworkSubscriptionID returns the subscription of the network resources of the cluster, the one that the
@@ -207,6 +217,7 @@ func (d *fileSharesResourceProvider) deleteMFSPrivateEndpoint(ctx context.Contex
 	}
 
 	for _, endpoint := range endpoints {
+		what := endpoint.String()
 		privateEndpoint, err := client.Get(ctx, endpoint.resourceGroup, endpoint.name, nil)
 		if err != nil {
 			if isMFSNotFound(err) {
@@ -222,7 +233,7 @@ func (d *fileSharesResourceProvider) deleteMFSPrivateEndpoint(ctx context.Contex
 				klog.Warningf("could not read %s, so the driver does not look for a private endpoint of file share(%s), which does not exist: %v", endpoint, id, err)
 				break
 			}
-			return newMFSPrivateEndpointError(err, "get", endpoint, id)
+			return newMFSNetworkError(err, "get", what, id)
 		}
 		if !isOwnedMFSPrivateEndpoint(privateEndpoint, id) {
 			klog.V(2).Infof("private endpoint %s was not created by the driver for file share(%s), so the driver does not delete it", ptr.Deref(privateEndpoint.ID, endpoint.name), id)
@@ -244,7 +255,7 @@ func (d *fileSharesResourceProvider) deleteMFSPrivateEndpoint(ctx context.Contex
 					klog.V(2).Infof("could not confirm that %s is gone after its delete returned not found: %v", endpoint, getErr)
 				}
 			}
-			return newMFSPrivateEndpointError(err, "delete", endpoint, id)
+			return newMFSNetworkError(err, "delete", what, id)
 		}
 	}
 	return nil

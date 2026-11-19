@@ -279,7 +279,7 @@ const (
 // The code of a network error says what the customer or the sidecar can do. A long running operation that fails has the
 // HTTP status of its status poll, 200, so the error code decides before the status does, and a policy denial has the
 // status 403, so it comes before the check for a missing permission.
-func TestNewMFSPrivateEndpointError(t *testing.T) {
+func TestNewMFSNetworkError(t *testing.T) {
 	id := MFSVolumeID{SubscriptionID: "sub1", ResourceGroup: "rg1", Name: "share1"}
 	tests := []struct {
 		name     string
@@ -308,11 +308,11 @@ func TestNewMFSPrivateEndpointError(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			want := "could not get private endpoint pe in resource group rg: " + test.wantText + ". File share " + id.String() + "."
+			want := "could not get thing: " + test.wantText + ". File share " + id.String() + "."
 			if test.wantHint != "" {
 				want += " " + test.wantHint
 			}
-			assert.Equal(t, status.Error(test.wantCode, want), newMFSPrivateEndpointError(test.err, "get", mfsPrivateEndpointRef{resourceGroup: "rg", name: "pe"}, id))
+			assert.Equal(t, status.Error(test.wantCode, want), newMFSNetworkError(test.err, "get", "thing", id))
 		})
 	}
 }
