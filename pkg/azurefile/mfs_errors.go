@@ -119,12 +119,10 @@ func toMFSStatusError(err error, resourceID string) error {
 // Differs from classic: classic wraps every error of these calls as Internal with the raw text. For a missing permission,
 // throttling, and a timeout, the codes are the ones that toMFSStatusError gives to a file share.
 func newMFSNetworkError(err error, action, resource string, id MFSVolumeID) error {
-	message := err.Error()
+	message := newMFSNetworkMessage(err, action, resource)
+	// respErr stays nil for an error that is not an ARM error.
 	var respErr *azcore.ResponseError
-	if errors.As(err, &respErr) {
-		message = getMFSErrorMessage(respErr)
-	}
-	message = fmt.Sprintf("could not %s %s: %s", action, resource, message)
+	errors.As(err, &respErr)
 
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
@@ -167,6 +165,18 @@ func newMFSPolicyOrLockError(respErr *azcore.ResponseError, message, resourceID 
 		return newMFSStatusError(codes.FailedPrecondition, message, resourceID, mfsScopeLockedHint)
 	}
 	return nil
+}
+
+// newMFSNetworkMessage returns "could not <action> <resource>: <message>" for the error of a call on a network
+// resource. The message is the ARM message when the error is an ARM error, and the text of the error otherwise.
+// A caller that needs a code that newMFSNetworkError does not give builds the error from this message.
+func newMFSNetworkMessage(err error, action, resource string) string {
+	message := err.Error()
+	var respErr *azcore.ResponseError
+	if errors.As(err, &respErr) {
+		message = getMFSErrorMessage(respErr)
+	}
+	return fmt.Sprintf("could not %s %s: %s", action, resource, message)
 }
 
 // newMFSStatusError returns the status error with the message format of every Microsoft.FileShares error: the ARM

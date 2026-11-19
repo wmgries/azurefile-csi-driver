@@ -140,11 +140,15 @@ type mfsCreateDefaults struct {
 
 // mfsCreateOptions is the request for a new file share, from the StorageClass parameters.
 type mfsCreateOptions struct {
-	ShareName      string
-	Location       string
-	SubscriptionID string
-	ResourceGroup  string
-	SizeGiB        int32
+	ShareName string
+	// GeneratedShareName is true when the driver made the file share name from the volume name, and false when the
+	// StorageClass set it with shareName. The name of the private endpoint and the cleanup after a failed
+	// CreateVolume depend on it.
+	GeneratedShareName bool
+	Location           string
+	SubscriptionID     string
+	ResourceGroup      string
+	SizeGiB            int32
 
 	MediaTier                      armfileshares.MediaTier
 	Redundancy                     armfileshares.Redundancy
@@ -161,6 +165,10 @@ type mfsCreateOptions struct {
 	SubnetName                  string
 	VNetLinkName                string
 	PrivateDNSZoneResourceGroup string
+
+	// SubnetFromCloudConfig is true when the StorageClass sets no subnetName of a private endpoint, and the subnet comes
+	// from the cloud config. A subnet that does not exist is then a problem of the cluster and not of the request.
+	SubnetFromCloudConfig bool
 
 	// AllowedSubnets are the resource IDs of the subnets that can reach the file share. The parser leaves them
 	// empty. The caller sets them after it enables the service endpoint on each subnet.

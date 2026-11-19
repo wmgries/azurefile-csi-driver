@@ -23,12 +23,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v9"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/privatedns/armprivatedns"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
@@ -53,6 +55,13 @@ const (
 	mfsPrivateEndpointShareNameLength = 40
 	// mfsPrivateEndpointHashBytes is the number of bytes of the hash in the private endpoint name, 16 hex characters.
 	mfsPrivateEndpointHashBytes = 8
+	// mfsPrivateEndpointConnectionSuffix ends the name of the connection of a private endpoint to its file share.
+	// Differs from classic: the name of the connection has the name of the private endpoint, where classic has the
+	// name of the storage account.
+	mfsPrivateEndpointConnectionSuffix = "-pvtsvcconn"
+	// mfsPrivateEndpointGroupID is the group ID of a file share for a private endpoint connection.
+	// Differs from classic: classic uses the storage type, file, for a storage account.
+	mfsPrivateEndpointGroupID = "FileShare"
 )
 
 // getMFSPrivateEndpointName returns the fixed name of the private endpoint of a file share. generatedShareName is
@@ -279,17 +288,26 @@ type mfsPrivateDNS struct {
 	vnetID            string
 }
 
-// mfsNetwork says where the network resources of the private endpoint of a file share are: the VNet, and the private
-// DNS zone and the VNet link. CreateVolume resolves it once, so that every step uses the same values.
+// mfsNetwork says where the network resources of the private endpoint of a file share are: the VNet and the subnet of
+// the private endpoint, and the private DNS zone and the VNet link. CreateVolume resolves it once, so that every step
+// of the private endpoint uses the same values.
 type mfsNetwork struct {
 	vnetResourceGroup string
 	vnetName          string
-	dns               mfsPrivateDNS
+	subnetName        string
+	// namedByRequest is true when the StorageClass sets the subnet, or the VNet. Otherwise all of them come from the
+	// cloud config, so a subnet that does not exist is a problem of the cluster, and not of the request.
+	namedByRequest bool
+	// vnetNamedByRequest is true when the StorageClass sets the VNet or its resource group. A StorageClass that sets
+	// only the subnet uses the VNet of the cloud config, so a VNet that does not exist is a problem of the cluster.
+	vnetNamedByRequest bool
+	dns                mfsPrivateDNS
 }
 
 // resolveMFSNetwork returns the network resources of the private endpoint of a file share, with the defaults of
 // classic. The VNet and its resource group come from the StorageClass, else from the cloud config. The zone is in the
-// resource group of the VNet, unless the StorageClass sets privateDNSZoneResourceGroup.
+// resource group of the VNet, unless the StorageClass sets privateDNSZoneResourceGroup. opts.SubnetName has the subnet
+// of the StorageClass, else the one of the cloud config, from the parser.
 func (d *fileSharesResourceProvider) resolveMFSNetwork(opts *mfsCreateOptions) *mfsNetwork {
 	vnetResourceGroup := opts.VNetResourceGroup
 	if vnetResourceGroup == "" {
@@ -308,8 +326,11 @@ func (d *fileSharesResourceProvider) resolveMFSNetwork(opts *mfsCreateOptions) *
 		linkName = vnetName + mfsVNetLinkSuffix
 	}
 	return &mfsNetwork{
-		vnetResourceGroup: vnetResourceGroup,
-		vnetName:          vnetName,
+		vnetResourceGroup:  vnetResourceGroup,
+		vnetName:           vnetName,
+		subnetName:         opts.SubnetName,
+		namedByRequest:     !opts.SubnetFromCloudConfig || opts.VNetName != "" || opts.VNetResourceGroup != "",
+		vnetNamedByRequest: opts.VNetName != "" || opts.VNetResourceGroup != "",
 		dns: mfsPrivateDNS{
 			zoneResourceGroup: zoneResourceGroup,
 			zoneName:          mfsPrivateDNSZonePrefix + d.getStorageEndPointSuffix(),
@@ -403,4 +424,174 @@ func ensureMFSNetworkResource(id MFSVolumeID, resource string, get, create func(
 		return newMFSNetworkError(err, "create", resource, id)
 	}
 	return nil
+}
+
+// ensureMFSPrivateEndpoint creates the private endpoint that connects a VNet subnet to the file share, or accepts the
+// one that the driver created for this file share earlier. The private endpoint has the fixed name of
+// getMFSPrivateEndpointName, in the VNet resource group, and the created-by tag. It returns where the private
+// endpoint is, for its DNS zone group. opts.SubnetName must be the one subnet of the private endpoint.
+//
+// A private endpoint with the name that the driver did not create for this file share is never changed:
+// FailedPrecondition. One that the driver created, and that is not provisioned, is written again, which repairs a
+// failed one, and an operation that is still running returns Aborted, so that the sidecar retries.
+//
+// The private endpoint is in the region of its VNet, and not in the region of the file share. Network rejects a private
+// endpoint in another region than its VNet, and a file share can be in a region other than the one of the cluster, so
+// the private endpoint has the region of the VNet: see getMFSVNetLocation.
+//
+// Differs from classic: the driver reads the private endpoint first, and checks that it is its own. Classic sends an
+// unconditional CreateOrUpdate on every call, with no read. Classic also puts the private endpoint in the region of the
+// storage account, so for an account in a region other than the one of the VNet, Network rejects it.
+func (d *fileSharesResourceProvider) ensureMFSPrivateEndpoint(ctx context.Context, opts *mfsCreateOptions, network *mfsNetwork, id MFSVolumeID) (mfsPrivateEndpointRef, error) {
+	factory, err := d.getMFSNetworkClientFactory()
+	if err != nil {
+		return mfsPrivateEndpointRef{}, newMFSStatusError(codes.Internal, fmt.Sprintf("failed to get network client: %v", err), id.String(), "")
+	}
+	endpoint := mfsPrivateEndpointRef{resourceGroup: network.vnetResourceGroup, name: getMFSPrivateEndpointName(id, opts.GeneratedShareName)}
+	what := endpoint.String()
+
+	client := factory.GetPrivateEndpointClient()
+	existing, err := client.Get(ctx, endpoint.resourceGroup, endpoint.name, nil)
+	switch {
+	case err == nil:
+		if !isOwnedMFSPrivateEndpoint(existing, id) {
+			return mfsPrivateEndpointRef{}, newMFSPrivateEndpointConflict(existing, endpoint, id)
+		}
+		switch state := ptr.Deref(existing.Properties.ProvisioningState, ""); state {
+		case armnetwork.ProvisioningStateSucceeded:
+			klog.V(2).Infof("%s already exists, skip creating", what)
+			return endpoint, nil
+		case armnetwork.ProvisioningStateFailed, armnetwork.ProvisioningStateCanceled:
+			klog.V(2).Infof("%s is in provisioning state %s, creating it again", what, state)
+		default:
+			return mfsPrivateEndpointRef{}, status.Errorf(codes.Aborted, "%s is being provisioned, its provisioning state is %q", what, state)
+		}
+	case isMFSNotFound(err):
+	default:
+		return mfsPrivateEndpointRef{}, newMFSNetworkError(err, "get", what, id)
+	}
+
+	// The VNet comes before the subnet, because the read of the subnet can write it.
+	location, err := d.getMFSVNetLocation(ctx, factory, network, id)
+	if err != nil {
+		return mfsPrivateEndpointRef{}, err
+	}
+	subnet, err := d.getMFSPrivateEndpointSubnet(ctx, factory, network, id)
+	if err != nil {
+		return mfsPrivateEndpointRef{}, err
+	}
+	klog.V(2).Infof("begin to create %s in subnet %s of VNet %s in %s, for the file share in %s", what, network.subnetName, network.vnetName, location, opts.Location)
+	start := time.Now()
+	_, err = client.CreateOrUpdate(ctx, endpoint.resourceGroup, endpoint.name, armnetwork.PrivateEndpoint{
+		Location: ptr.To(location),
+		Tags:     map[string]*string{consts.CreatedByTag: ptr.To(mfsCreatedByValue)},
+		Properties: &armnetwork.PrivateEndpointProperties{
+			Subnet: subnet,
+			PrivateLinkServiceConnections: []*armnetwork.PrivateLinkServiceConnection{{
+				Name: ptr.To(endpoint.name + mfsPrivateEndpointConnectionSuffix),
+				Properties: &armnetwork.PrivateLinkServiceConnectionProperties{
+					GroupIDs:             []*string{ptr.To(mfsPrivateEndpointGroupID)},
+					PrivateLinkServiceID: ptr.To(id.String()),
+				},
+			}},
+		},
+	})
+	if err != nil {
+		return mfsPrivateEndpointRef{}, newMFSNetworkError(err, "create", what, id)
+	}
+	klog.V(2).Infof("create %s successfully in %s", what, time.Since(start).Round(time.Millisecond))
+	return endpoint, nil
+}
+
+// getMFSVNetLocation returns the region of the VNet of the private endpoint, which is the region that the private
+// endpoint must have. The subnet has no region, so a VNet that the StorageClass names is read, which needs
+// Microsoft.Network/virtualNetworks/read. The region of a VNet cannot change, so the driver does not cache it.
+//
+// The VNet of the cloud config is the VNet of the nodes, and a network interface is in the region of its VNet, so its
+// region is the location of the cloud config. The driver does not read that VNet, so the cluster needs no permission
+// that classic does not need: classic never reads a VNet. A cloud config with no location is read as well.
+func (d *fileSharesResourceProvider) getMFSVNetLocation(ctx context.Context, factory azclient.ClientFactory, network *mfsNetwork, id MFSVolumeID) (string, error) {
+	if !network.vnetNamedByRequest && d.cloud.Location != "" {
+		return d.cloud.Location, nil
+	}
+	what := fmt.Sprintf("VNet %s in resource group %s", network.vnetName, network.vnetResourceGroup)
+	vnet, err := factory.GetVirtualNetworkClient().Get(ctx, network.vnetResourceGroup, network.vnetName, nil)
+	if err != nil {
+		if isMFSNotFound(err) {
+			return "", newMFSNetworkNotFoundError(err, what, network.vnetNamedByRequest, mfsVNetFromCloudConfigHint, id)
+		}
+		return "", newMFSNetworkError(err, "get", what, id)
+	}
+	if vnet == nil || ptr.Deref(vnet.Location, "") == "" {
+		return "", newMFSStatusError(codes.Internal, fmt.Sprintf("the %s has no location", what), id.String(), "")
+	}
+	return *vnet.Location, nil
+}
+
+const (
+	mfsSubnetFromCloudConfigHint = "The StorageClass names no subnet and no VNet, so they come from the cloud config: fix the cloud config, or set subnetName, vnetName, and vnetResourceGroup in the StorageClass."
+	mfsVNetFromCloudConfigHint   = "The StorageClass names no VNet, so it comes from the cloud config: fix the cloud config, or set vnetName and vnetResourceGroup in the StorageClass."
+)
+
+// newMFSNetworkNotFoundError returns the error for a subnet or a VNet that does not exist: InvalidArgument when the
+// request names it, and FailedPrecondition, with the hint for the cloud config, when the cloud config does, because
+// the cluster has the problem and an administrator can fix it, and then the same request can succeed.
+func newMFSNetworkNotFoundError(err error, what string, namedByRequest bool, cloudConfigHint string, id MFSVolumeID) error {
+	message := newMFSNetworkMessage(err, "get", what)
+	if namedByRequest {
+		return newMFSStatusError(codes.InvalidArgument, message, id.String(), "Check subnetName, vnetName, and vnetResourceGroup in the StorageClass and in the cloud config.")
+	}
+	return newMFSStatusError(codes.FailedPrecondition, message, id.String(), cloudConfigHint)
+}
+
+// getMFSPrivateEndpointSubnet reads the subnet for a private endpoint. If the subnet does not say whether private
+// endpoint network policies apply, it sets them to Disabled before the private endpoint is created, as classic does.
+// A subnet that sets the policies is not changed. A subnet or a VNet that does not exist is InvalidArgument when the
+// request names it, and FailedPrecondition when the cloud config does: see newMFSNetworkNotFoundError.
+func (d *fileSharesResourceProvider) getMFSPrivateEndpointSubnet(ctx context.Context, factory azclient.ClientFactory, network *mfsNetwork, id MFSVolumeID) (*armnetwork.Subnet, error) {
+	client := factory.GetSubnetClient()
+	what := fmt.Sprintf("subnet %s of VNet %s in resource group %s", network.subnetName, network.vnetName, network.vnetResourceGroup)
+	subnet, err := client.Get(ctx, network.vnetResourceGroup, network.vnetName, network.subnetName, nil)
+	if err != nil {
+		if isMFSNotFound(err) {
+			return nil, newMFSNetworkNotFoundError(err, what, network.namedByRequest, mfsSubnetFromCloudConfigHint, id)
+		}
+		return nil, newMFSNetworkError(err, "get", what, id)
+	}
+	if subnet == nil || subnet.Properties == nil {
+		klog.Errorf("the properties of %s are nil", what)
+		return subnet, nil
+	}
+	if subnet.Properties.PrivateEndpointNetworkPolicies != nil {
+		klog.V(2).Infof("the private endpoint network policies of %s are %s", what, ptr.Deref(subnet.Properties.PrivateEndpointNetworkPolicies, ""))
+		return subnet, nil
+	}
+	klog.V(2).Infof("the private endpoint network policies of %s are not set, so the driver disables them", what)
+	subnet.Properties.PrivateEndpointNetworkPolicies = ptr.To(armnetwork.VirtualNetworkPrivateEndpointNetworkPoliciesDisabled)
+	if _, err := client.CreateOrUpdate(ctx, network.vnetResourceGroup, network.vnetName, network.subnetName, *subnet); err != nil {
+		return nil, newMFSNetworkError(err, "update", what, id)
+	}
+	return subnet, nil
+}
+
+// newMFSPrivateEndpointConflict returns the error for a private endpoint that has the name of the driver's private
+// endpoint, but that the driver did not create for this file share. The driver does not change it.
+func newMFSPrivateEndpointConflict(privateEndpoint *armnetwork.PrivateEndpoint, endpoint mfsPrivateEndpointRef, id MFSVolumeID) error {
+	target := ""
+	if privateEndpoint != nil && privateEndpoint.Properties != nil {
+		for _, connections := range [][]*armnetwork.PrivateLinkServiceConnection{privateEndpoint.Properties.PrivateLinkServiceConnections, privateEndpoint.Properties.ManualPrivateLinkServiceConnections} {
+			for _, connection := range connections {
+				if connection != nil && connection.Properties != nil && target == "" {
+					target = ptr.Deref(connection.Properties.PrivateLinkServiceID, "")
+				}
+			}
+		}
+	}
+	if strings.EqualFold(target, id.String()) {
+		return status.Errorf(codes.FailedPrecondition, "%s connects to file share %s, but the driver did not create it: the driver did not change it, delete or rename that private endpoint", endpoint, id)
+	}
+	if target == "" {
+		target = "no private link service"
+	}
+	return status.Errorf(codes.FailedPrecondition, "%s connects to %s, not to file share %s: the driver did not change it, delete or rename that private endpoint", endpoint, target, id)
 }
