@@ -40,6 +40,7 @@ func TestParseMFSCreateParametersDefaults(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, &mfsCreateOptions{
 		ShareName:           "pvcn-abc",
+		GeneratedShareName:  true,
 		Location:            "eastus2",
 		SubscriptionID:      "cluster-sub",
 		ResourceGroup:       "cluster-rg",
@@ -53,6 +54,38 @@ func TestParseMFSCreateParametersDefaults(t *testing.T) {
 		ProvisionedThroughputMiBPerSec: 104,
 		Tags:                           map[string]string{},
 	}, options)
+}
+
+// The private endpoint name and the cleanup after a failed CreateVolume depend on whether the driver made the file
+// share name, so the parser says it.
+func TestParseMFSCreateParametersGeneratedShareName(t *testing.T) {
+	tests := []struct {
+		name       string
+		parameters map[string]string
+		want       bool
+	}{
+		// The name is the one that the driver would make for this volume, but the StorageClass set it, so it is fixed.
+		{name: "a shareName equal to the generated name", parameters: map[string]string{"shareName": "pvcn-abc"}, want: false},
+		{name: "empty shareName", parameters: map[string]string{"shareName": ""}, want: true},
+		{name: "a prefix", parameters: map[string]string{"shareNamePrefix": "team"}, want: true},
+		{name: "a fixed shareName", parameters: map[string]string{"shareName": "my-share"}, want: false},
+		{name: "a template in shareName", parameters: map[string]string{"shareName": "${pvc.metadata.name}-data", "csi.storage.k8s.io/pvc/name": "claim"}, want: false},
+		// The template gives an empty name, so the driver uses the volume name, as getMFSFileShareName does.
+		{name: "a template that gives an empty name", parameters: map[string]string{"shareName": "${pvc.metadata.name}", "csi.storage.k8s.io/pvc/name": ""}, want: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			parameters := map[string]string{"resourceProvider": "Microsoft.FileShares"}
+			for k, v := range test.parameters {
+				parameters[k] = v
+			}
+			options, err := parseMFSCreateParameters(parameters, "pvc-abc", 10, testMFSDefaults)
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.Equal(t, test.want, options.GeneratedShareName)
+		})
+	}
 }
 
 func TestParseMFSCreateParametersExplicitValues(t *testing.T) {
@@ -73,11 +106,12 @@ func TestParseMFSCreateParametersExplicitValues(t *testing.T) {
 		"rootSquashType":                   "RootSquash",
 		"encryptInTransit":                 "false",
 		"publicNetworkAccess":              "Enabled",
-		"networkEndpointType":              "serviceEndpoint",
+		"networkEndpointType":              "PrivateEndpoint",
 		"vnetResourceGroup":                "vnet-rg",
 		"vnetName":                         "vnet",
 		"subnetName":                       "subnet",
 		"vnetLinkName":                     "link",
+		"privateDNSZoneResourceGroup":      "dns-rg",
 		"tags":                             "a=1;b=2",
 		"tagValueDelimiter":                ";",
 		"mountPermissions":                 "0777",
@@ -100,11 +134,12 @@ func TestParseMFSCreateParametersExplicitValues(t *testing.T) {
 		RootSquash:                     to.Ptr(armfileshares.ShareRootSquashRootSquash),
 		EncryptInTransit:               false,
 		PublicNetworkAccess:            to.Ptr(armfileshares.PublicNetworkAccessEnabled),
-		NetworkEndpointType:            "serviceendpoint", // The value is not case sensitive, so the options have the driver's spelling.
+		NetworkEndpointType:            "privateendpoint", // The value is not case sensitive, so the options have the driver's spelling.
 		VNetResourceGroup:              "vnet-rg",
 		VNetName:                       "vnet",
 		SubnetName:                     "subnet",
 		VNetLinkName:                   "link",
+		PrivateDNSZoneResourceGroup:    "dns-rg",
 		Tags:                           map[string]string{"a": "1", "b": "2"},
 		FolderName:                     "claim-dir",
 	}, options)
@@ -119,11 +154,85 @@ func TestParseMFSCreateParametersValuesInAnyCase(t *testing.T) {
 		"protocol":            "NFS",
 		"fsType":              "Nfs",
 		"rootSquashType":      "allsquash",
-		"publicNetworkAccess": "ENABLED",
+		"publicNetworkAccess": "DISABLED",
+		"networkEndpointType": "privateEndpoint",
+		"subnetName":          "subnet",
 	}, "pvc-abc", 10, testMFSDefaults)
 	assert.NoError(t, err)
 	assert.Equal(t, to.Ptr(armfileshares.ShareRootSquashAllSquash), options.RootSquash)
-	assert.Equal(t, to.Ptr(armfileshares.PublicNetworkAccessEnabled), options.PublicNetworkAccess)
+	assert.Equal(t, to.Ptr(armfileshares.PublicNetworkAccessDisabled), options.PublicNetworkAccess)
+}
+
+// A private endpoint has one subnet. The check comes after the default from the cloud config, so a subnet name that
+// would fail at Azure after the file share exists fails before any call.
+func TestParseMFSCreateParametersPrivateEndpointSubnet(t *testing.T) {
+	const noSubnet = "a private endpoint needs a subnet: set subnetName in the StorageClass, or subnetName in the cloud config"
+	tests := []struct {
+		name       string
+		parameters map[string]string
+		configured string
+		wantSubnet string
+		// wantFromConfig is true when the cloud config gave the subnet, which changes the code of an error about it.
+		wantFromConfig bool
+		wantMessage    string
+	}{
+		{name: "the StorageClass sets the subnet", parameters: map[string]string{"networkEndpointType": "privateEndpoint", "subnetName": "aks"}, wantSubnet: "aks"},
+		{name: "the cloud config has the subnet", parameters: map[string]string{"networkEndpointType": "privateEndpoint"}, configured: "node", wantSubnet: "node", wantFromConfig: true},
+		{name: "the StorageClass wins over the cloud config", parameters: map[string]string{"networkEndpointType": "privateEndpoint", "subnetName": "aks"}, configured: "node", wantSubnet: "aks"},
+		{name: "an empty subnetName in the StorageClass is the default", parameters: map[string]string{"networkEndpointType": "privateEndpoint", "subnetName": ""}, configured: "node", wantSubnet: "node", wantFromConfig: true},
+		// The value of networkEndpointType is not case sensitive, so the check applies to any spelling.
+		{name: "another spelling of the endpoint type", parameters: map[string]string{"networkEndpointType": "PRIVATEENDPOINT"}, configured: "node", wantSubnet: "node", wantFromConfig: true},
+		{name: "public network access disabled is for a private endpoint", parameters: map[string]string{"networkEndpointType": "privateEndpoint", "publicNetworkAccess": "Disabled", "subnetName": "aks"}, wantSubnet: "aks"},
+		{
+			name:        "a list of subnets in the StorageClass",
+			parameters:  map[string]string{"networkEndpointType": "privateEndpoint", "subnetName": "aks,gpu"},
+			wantMessage: "subnetName(aks,gpu) can only contain one subnet for private endpoint: set subnetName in the StorageClass to the subnet of the private endpoint",
+		},
+		{
+			// The list comes from the cloud config, where it is valid for service endpoints.
+			name:        "a list of subnets in the cloud config",
+			parameters:  map[string]string{"networkEndpointType": "privateEndpoint"},
+			configured:  "aks,gpu",
+			wantMessage: "subnetName(aks,gpu) can only contain one subnet for private endpoint: set subnetName in the StorageClass to the subnet of the private endpoint",
+		},
+		{name: "no subnet anywhere", parameters: map[string]string{"networkEndpointType": "privateEndpoint"}, wantMessage: noSubnet},
+		// A subnet name has no white space. A value of only spaces is not empty, so it does not take the default.
+		{name: "only spaces in the StorageClass", parameters: map[string]string{"networkEndpointType": "privateEndpoint", "subnetName": "  "}, configured: "node", wantMessage: `subnetName("  ") cannot contain white space: set subnetName in the StorageClass, or in the cloud config, to the name of one subnet`},
+		// unicode.IsSpace rejects more than the ASCII white space: a no-break space looks like a space and is not a valid
+		// subnet name.
+		{name: "a no-break space in the name", parameters: map[string]string{"networkEndpointType": "privateEndpoint", "subnetName": "aks\u00a0gpu"}, wantMessage: `subnetName("aks\u00a0gpu") cannot contain white space: set subnetName in the StorageClass, or in the cloud config, to the name of one subnet`},
+		{name: "a space inside the name", parameters: map[string]string{"networkEndpointType": "privateEndpoint", "subnetName": "my subnet"}, wantMessage: `subnetName("my subnet") cannot contain white space: set subnetName in the StorageClass, or in the cloud config, to the name of one subnet`},
+		{name: "a space after the name", parameters: map[string]string{"networkEndpointType": "privateEndpoint", "subnetName": "aks "}, wantMessage: `subnetName("aks ") cannot contain white space: set subnetName in the StorageClass, or in the cloud config, to the name of one subnet`},
+		{name: "a tab in the cloud config", parameters: map[string]string{"networkEndpointType": "privateEndpoint"}, configured: "aks\t", wantMessage: `subnetName("aks\t") cannot contain white space: set subnetName in the StorageClass, or in the cloud config, to the name of one subnet`},
+		// The list check comes first, with the message of classic, and the white space after a comma is a list.
+		{name: "a list with a space after the comma", parameters: map[string]string{"networkEndpointType": "privateEndpoint", "subnetName": "aks, gpu"}, wantMessage: "subnetName(aks, gpu) can only contain one subnet for private endpoint: set subnetName in the StorageClass to the subnet of the private endpoint"},
+		// A service endpoint does not use the rule: its list can have spaces, and the service endpoint code splits it.
+		{name: "a service endpoint with a space", parameters: map[string]string{"networkEndpointType": "serviceEndpoint", "subnetName": "aks, gpu"}, wantSubnet: "aks, gpu"},
+		// A service endpoint with no subnetName updates every subnet of the VNet, so the default must not fill the field.
+		{name: "a service endpoint leaves the subnet empty", parameters: map[string]string{"networkEndpointType": "serviceEndpoint"}, configured: "node", wantSubnet: ""},
+		{name: "a service endpoint with a list of subnets", parameters: map[string]string{"networkEndpointType": "serviceEndpoint", "subnetName": "aks,gpu"}, wantSubnet: "aks,gpu"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			parameters := map[string]string{"resourceProvider": "Microsoft.FileShares"}
+			for k, v := range test.parameters {
+				parameters[k] = v
+			}
+			defaults := testMFSDefaults
+			defaults.SubnetName = test.configured
+			options, err := parseMFSCreateParameters(parameters, "pvc-abc", 10, defaults)
+			if test.wantMessage != "" {
+				assert.Equal(t, status.Error(codes.InvalidArgument, test.wantMessage), err)
+				return
+			}
+			// A failed parse has no options, so the check stops the row instead of reading nil options.
+			if !assert.NoError(t, err) {
+				return
+			}
+			assert.Equal(t, test.wantSubnet, options.SubnetName)
+			assert.Equal(t, test.wantFromConfig, options.SubnetFromCloudConfig)
+		})
+	}
 }
 
 func TestParseMFSCreateParametersNamesAndInvalidValues(t *testing.T) {
@@ -380,12 +489,6 @@ func TestParseMFSCreateParametersRejectedValues(t *testing.T) {
 			name:        "public network access disabled with a service endpoint",
 			parameters:  map[string]string{"publicNetworkAccess": "Disabled"},
 			wantMessage: `publicNetworkAccess "Disabled" blocks service endpoint access to the file share: set networkEndpointType to privateEndpoint, or set publicNetworkAccess to "Enabled"`,
-		},
-		{
-			// Disabled needs a private endpoint, so this fails too, and a volume never has no way to reach its file share.
-			name:        "a private endpoint, with public network access disabled",
-			parameters:  map[string]string{"networkEndpointType": "privateEndpoint", "publicNetworkAccess": "Disabled"},
-			wantMessage: `networkEndpointType "privateEndpoint" is not supported for Microsoft.FileShares in this driver version: use "serviceEndpoint", or update the driver`,
 		},
 		{
 			name:        "an endpoint type that does not exist",

@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
@@ -136,6 +137,9 @@ type mfsCreateDefaults struct {
 	Location       string
 	SubscriptionID string
 	ResourceGroup  string
+	// SubnetName is the subnet of a private endpoint when the StorageClass sets none. A service endpoint does not use it:
+	// with no subnetName, the driver enables the service endpoint on every subnet of the VNet.
+	SubnetName string
 }
 
 // mfsCreateOptions is the request for a new file share, from the StorageClass parameters.
@@ -327,11 +331,27 @@ func parseMFSCreateParameters(parameters map[string]string, volumeName string, r
 		return nil, status.Errorf(codes.InvalidArgument, "fsType %q is not supported when resourceProvider is %s: %s supports NFS only, remove fsType, or set it to %q", fsType, microsoftFileShares, microsoftFileShares, nfs)
 	}
 
-	// Until private endpoint networking is implemented, a volume with a private endpoint would have no way
-	// to reach its file share, so the request fails before any file share is created. The checks after this
-	// one are written for a driver that supports private endpoints.
+	// Differs from classic: the subnet of a private endpoint is resolved and checked here, before any file share exists.
+	// Classic uses the subnetName of the cloud config when the StorageClass sets none, and does not check it. An empty
+	// subnet fails in the Azure SDK, and a list of subnets fails at Azure, in the step that creates the private
+	// endpoint, which comes after the storage account. For a file share, that step comes after the file share, so the
+	// driver would create it and then delete it. The check of a list in the StorageClass is the one of classic.
 	if strings.EqualFold(networkEndpointType, privateEndpoint) {
-		return nil, status.Errorf(codes.InvalidArgument, "networkEndpointType \"privateEndpoint\" is not supported for %s in this driver version: use \"serviceEndpoint\", or update the driver", microsoftFileShares)
+		if options.SubnetName == "" {
+			options.SubnetName = defaults.SubnetName
+			options.SubnetFromCloudConfig = true
+		}
+		if strings.Contains(options.SubnetName, ",") {
+			return nil, status.Errorf(codes.InvalidArgument, "subnetName(%s) can only contain one subnet for private endpoint: set subnetName in the StorageClass to the subnet of the private endpoint", options.SubnetName)
+		}
+		// A subnet name has letters, numbers, underscores, periods, and hyphens, so a name with white space, such as a
+		// value of only spaces, can only fail at Azure. A value of only spaces is not the default, so it is an error too.
+		if strings.ContainsFunc(options.SubnetName, unicode.IsSpace) {
+			return nil, status.Errorf(codes.InvalidArgument, "subnetName(%q) cannot contain white space: set subnetName in the StorageClass, or in the cloud config, to the name of one subnet", options.SubnetName)
+		}
+		if options.SubnetName == "" {
+			return nil, status.Errorf(codes.InvalidArgument, "a private endpoint needs a subnet: set subnetName in the StorageClass, or subnetName in the cloud config")
+		}
 	}
 	if strings.EqualFold(publicNetworkAccess, string(armfileshares.PublicNetworkAccessDisabled)) && !strings.EqualFold(networkEndpointType, privateEndpoint) {
 		return nil, status.Errorf(codes.InvalidArgument, "publicNetworkAccess \"Disabled\" blocks service endpoint access to the file share: set networkEndpointType to privateEndpoint, or set publicNetworkAccess to \"Enabled\"")
@@ -392,7 +412,7 @@ func parseMFSCreateParameters(parameters map[string]string, volumeName string, r
 	options.FolderName = replaceWithMap(folderName, volumeMetadataReplaceMap)
 
 	// NFS is the only protocol that Microsoft.FileShares supports, so every request that passes the checks above is for NFS.
-	options.ShareName, err = getMFSFileShareName(shareName, shareNamePrefix, volumeName, nfs, volumeMetadataReplaceMap)
+	options.ShareName, options.GeneratedShareName, err = getMFSFileShareName(shareName, shareNamePrefix, volumeName, nfs, volumeMetadataReplaceMap)
 	if err != nil {
 		return nil, err
 	}
@@ -417,17 +437,23 @@ func parseMFSCreateParameters(parameters map[string]string, volumeName string, r
 // getMFSFileShareName returns the name of the file share: shareName with the templates replaced, or the
 // optional prefix and the volume name. An NFS file share with no prefix gets "pvcn" in place of the first "pvc"
 // of the volume name, as in classic. It changes the name as classic does: lowercase, at most 63 characters,
-// and "--" replaced once.
+// and "--" replaced once. The second result is true when the driver made the name from the volume name.
+//
 // Differs from classic: an invalid name returns InvalidArgument. Classic makes up a random name, which is
 // different on every retry of the same request.
-func getMFSFileShareName(shareName, shareNamePrefix, volumeName, protocol string, replaceMap map[string]string) (string, error) {
+//
+// Differs from classic: the name is generated when shareName expands to an empty name, for example a template with a
+// parameter that has no value, because the file share then has the name of the volume. The classic cleanup tests the
+// shareName parameter before the templates are replaced.
+func getMFSFileShareName(shareName, shareNamePrefix, volumeName, protocol string, replaceMap map[string]string) (string, bool, error) {
 	if !isSupportedShareNamePrefix(shareNamePrefix) {
-		return "", status.Errorf(codes.InvalidArgument,
+		return "", false, status.Errorf(codes.InvalidArgument,
 			"shareNamePrefix(%s) can only contain lowercase letters, numbers, hyphens, and length should be less than 21", shareNamePrefix)
 	}
 
 	name := replaceWithMap(shareName, replaceMap)
-	if name == "" {
+	generated := name == ""
+	if generated {
 		name = volumeName
 		if shareNamePrefix != "" {
 			name = shareNamePrefix + "-" + volumeName
@@ -442,10 +468,10 @@ func getMFSFileShareName(shareName, shareNamePrefix, volumeName, protocol string
 	}
 	validName = strings.ReplaceAll(validName, "--", "-")
 	if !mfsShareNameRegexp.MatchString(validName) || strings.Contains(validName, "--") {
-		return "", status.Errorf(codes.InvalidArgument,
+		return "", false, status.Errorf(codes.InvalidArgument,
 			"file share name %q is not valid for Microsoft.FileShares: a name has 3 to 63 lowercase letters, numbers, and hyphens, starts and ends with a letter or number, and has no two hyphens in a row, set shareName to a valid name, or remove it to use the volume name", name)
 	}
-	return validName, nil
+	return validName, generated, nil
 }
 
 // The isSupportedMFS functions are like isSupportedPublicNetworkAccess and the other classic checks. An empty

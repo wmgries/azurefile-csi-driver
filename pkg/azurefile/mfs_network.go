@@ -356,7 +356,7 @@ func (d *fileSharesResourceProvider) resolveMFSNetwork(opts *mfsCreateOptions) *
 
 // ensureMFSPrivateDNS creates the private DNS zone, and then the VNet link, for the private endpoint of a file share.
 // A zone or a link that exists is used as it is, as in classic. The driver does not check the VNet of a link that has
-// the name. CreateVolume will call this before it creates the file share, as classic does before it creates a storage
+// the name. CreateVolume calls this before it creates the file share, as classic does before it creates a storage
 // account, so that a missing permission on the DNS resource group fails the call before the file share exists. The
 // driver never deletes the zone or the link, because other volumes, and classic volumes, use them.
 //
