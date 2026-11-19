@@ -31,6 +31,7 @@ import (
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/mock_azclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/privatednszonegroupclient/mock_privatednszonegroupclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/privateendpointclient/mock_privateendpointclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/privatezoneclient/mock_privatezoneclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/subnetclient/mock_subnetclient"
@@ -1108,6 +1109,122 @@ func TestEnsureMFSPrivateEndpoint(t *testing.T) {
 			ref, err := provider.ensureMFSPrivateEndpoint(callCtx, &test.opts, provider.resolveMFSNetwork(&test.opts), id)
 			assert.Equal(t, test.wantErr, err)
 			assert.Equal(t, test.wantRef, ref)
+		})
+	}
+}
+
+func TestEnsureMFSPrivateDNSZoneGroup(t *testing.T) {
+	id := MFSVolumeID{SubscriptionID: "sub1", ResourceGroup: "rg1", Name: "share1"}
+	type contextKey struct{}
+	cancelable, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	callCtx := context.WithValue(cancelable, contextKey{}, "request")
+	ctx := gomock.Cond(func(x context.Context) bool { return x.Value(contextKey{}) == "request" && x.Done() != nil })
+	const deniedMessage = "The client does not have authorization to perform the action"
+	forbidden := newTestARMError(http.StatusForbidden, "AuthorizationFailed", deniedMessage+".")
+	endpoint := mfsPrivateEndpointRef{resourceGroup: "vnet-rg", name: "share1-pe"}
+	const zoneName = "privatelink.file.core.windows.net"
+	zoneGroupOf := func(name, zoneID string) armnetwork.PrivateDNSZoneGroup {
+		return armnetwork.PrivateDNSZoneGroup{
+			Properties: &armnetwork.PrivateDNSZoneGroupPropertiesFormat{
+				PrivateDNSZoneConfigs: []*armnetwork.PrivateDNSZoneConfig{{
+					Name:       to.Ptr(name),
+					Properties: &armnetwork.PrivateDNSZonePropertiesFormat{PrivateDNSZoneID: to.Ptr(zoneID)},
+				}},
+			},
+		}
+	}
+	zoneGroup := func(zoneID string) armnetwork.PrivateDNSZoneGroup {
+		return zoneGroupOf(zoneName, zoneID)
+	}
+	zoneIDOf := func(subscription, resourceGroup string) string {
+		return "/subscriptions/" + subscription + "/resourceGroups/" + resourceGroup + "/providers/Microsoft.Network/privateDnsZones/" + zoneName
+	}
+
+	tests := []struct {
+		name     string
+		opts     mfsCreateOptions
+		cloud    func(cloud *storage.AccountRepo)
+		noClient bool
+		expect   func(g *mock_privatednszonegroupclient.MockInterface)
+		wantErr  error
+	}{
+		{
+			// The zone group is a child of the private endpoint, so it goes in the resource group of the private endpoint,
+			// and the zone ID has the resource group of the zone. They differ in this case.
+			name: "the zone is in the resource group of the StorageClass, and the network subscription is another one",
+			opts: mfsCreateOptions{PrivateDNSZoneResourceGroup: "dns-rg"},
+			cloud: func(cloud *storage.AccountRepo) {
+				cloud.NetworkResourceSubscriptionID = "net-sub"
+			},
+			expect: func(g *mock_privatednszonegroupclient.MockInterface) {
+				g.EXPECT().CreateOrUpdate(ctx, "vnet-rg", "share1-pe", "default", zoneGroup(zoneIDOf("net-sub", "dns-rg"))).Return(nil, nil)
+			},
+		},
+		{
+			// The zone is in the VNet resource group, and the cloud config has no network subscription, so the zone is in
+			// the subscription of the cluster.
+			name: "the zone is in the VNet resource group, and there is no network subscription",
+			expect: func(g *mock_privatednszonegroupclient.MockInterface) {
+				g.EXPECT().CreateOrUpdate(ctx, "vnet-rg", "share1-pe", "default", zoneGroup(zoneIDOf("cloud-sub", "vnet-rg"))).Return(nil, nil)
+			},
+		},
+		{
+			name: "the StorageClass sets the VNet resource group, so the zone ID has it",
+			opts: mfsCreateOptions{VNetResourceGroup: "sc-rg"},
+			expect: func(g *mock_privatednszonegroupclient.MockInterface) {
+				g.EXPECT().CreateOrUpdate(ctx, "vnet-rg", "share1-pe", "default", zoneGroup(zoneIDOf("cloud-sub", "sc-rg"))).Return(nil, nil)
+			},
+		},
+		{
+			// The zone name has the storage endpoint suffix of the cloud, in the name of the zone config and in the zone ID.
+			// The name and the ID are written out, and not built from the name of the public cloud.
+			name: "the cloud is Azure Government, so the zone has the suffix of that cloud",
+			cloud: func(cloud *storage.AccountRepo) {
+				cloud.Environment = &azclient.Environment{StorageEndpointSuffix: "core.usgovcloudapi.net"}
+			},
+			expect: func(g *mock_privatednszonegroupclient.MockInterface) {
+				g.EXPECT().CreateOrUpdate(ctx, "vnet-rg", "share1-pe", "default", zoneGroupOf("privatelink.file.core.usgovcloudapi.net",
+					"/subscriptions/cloud-sub/resourceGroups/vnet-rg/providers/Microsoft.Network/privateDnsZones/privatelink.file.core.usgovcloudapi.net")).Return(nil, nil)
+			},
+		},
+		{
+			name: "the create fails",
+			expect: func(g *mock_privatednszonegroupclient.MockInterface) {
+				g.EXPECT().CreateOrUpdate(ctx, "vnet-rg", "share1-pe", "default", gomock.Any()).Return(nil, forbidden)
+			},
+			wantErr: status.Error(codes.PermissionDenied, "could not create DNS zone group default of private endpoint share1-pe in resource group vnet-rg: "+deniedMessage+". File share "+id.String()+". "+permissionDeniedHint),
+		},
+		{
+			name:     "no network client factory",
+			noClient: true,
+			expect:   func(g *mock_privatednszonegroupclient.MockInterface) {},
+			wantErr:  status.Error(codes.Internal, "failed to get network client: cloud or NetworkClientFactory is nil. File share "+id.String()+"."),
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			groups := mock_privatednszonegroupclient.NewMockInterface(ctrl)
+			factory := mock_azclient.NewMockClientFactory(ctrl)
+			factory.EXPECT().GetPrivateDNSZoneGroupClient().Return(groups).AnyTimes()
+			d := NewFakeDriver()
+			d.cloud = &storage.AccountRepo{NetworkClientFactory: factory}
+			if test.noClient {
+				d.cloud.NetworkClientFactory = nil
+			}
+			d.cloud.SubscriptionID = "cloud-sub"
+			d.cloud.ResourceGroup = "cloud-rg"
+			d.cloud.VnetResourceGroup = "vnet-rg"
+			d.cloud.VnetName = "cloud-vnet"
+			if test.cloud != nil {
+				test.cloud(d.cloud)
+			}
+			test.expect(groups)
+
+			provider := &fileSharesResourceProvider{d}
+			err := provider.ensureMFSPrivateDNSZoneGroup(callCtx, provider.resolveMFSNetwork(&test.opts), id, endpoint)
+			assert.Equal(t, test.wantErr, err)
 		})
 	}
 }

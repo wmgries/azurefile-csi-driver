@@ -278,6 +278,10 @@ const (
 	mfsPrivateDNSZonePrefix = "privatelink.file."
 	// mfsVNetLinkSuffix comes after the VNet name in the default name of the VNet link, as for classic.
 	mfsVNetLinkSuffix = "-vnetlink"
+	// mfsPrivateDNSZoneGroupName is the name of the DNS zone group of a private endpoint. The DNS zone group is a child
+	// of the private endpoint, so a fixed name is unique.
+	// Differs from classic: classic names it <storage account>-dnszonegroup.
+	mfsPrivateDNSZoneGroupName = "default"
 )
 
 // mfsPrivateDNS says where the private DNS zone and the VNet link of a file share are.
@@ -286,6 +290,7 @@ type mfsPrivateDNS struct {
 	zoneName          string
 	linkName          string
 	vnetID            string
+	zoneID            string
 }
 
 // mfsNetwork says where the network resources of the private endpoint of a file share are: the VNet and the subnet of
@@ -325,6 +330,12 @@ func (d *fileSharesResourceProvider) resolveMFSNetwork(opts *mfsCreateOptions) *
 	if linkName == "" {
 		linkName = vnetName + mfsVNetLinkSuffix
 	}
+	zoneName := mfsPrivateDNSZonePrefix + d.getStorageEndPointSuffix()
+	networkSubscriptionID := d.getMFSNetworkSubscriptionID()
+	// Differs from classic: the IDs of the VNet of the link and of the zone of the DNS zone group have the subscription
+	// of the network resources, which is the subscription of the clients that create the link and the zone. Classic uses
+	// the subscription of the cluster, so with a networkResourceSubscriptionID in the cloud config its link names a VNet
+	// that is not in that subscription, and its DNS zone group names a zone that is not in it.
 	return &mfsNetwork{
 		vnetResourceGroup:  vnetResourceGroup,
 		vnetName:           vnetName,
@@ -333,13 +344,12 @@ func (d *fileSharesResourceProvider) resolveMFSNetwork(opts *mfsCreateOptions) *
 		vnetNamedByRequest: opts.VNetName != "" || opts.VNetResourceGroup != "",
 		dns: mfsPrivateDNS{
 			zoneResourceGroup: zoneResourceGroup,
-			zoneName:          mfsPrivateDNSZonePrefix + d.getStorageEndPointSuffix(),
+			zoneName:          zoneName,
 			linkName:          linkName,
-			// Differs from classic: the ID has the subscription of the network resources, which is the subscription of the
-			// client that creates the link. Classic uses the subscription of the cluster, so with a
-			// networkResourceSubscriptionID in the cloud config its link names a VNet that is not in that subscription.
 			vnetID: fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/virtualNetworks/%s",
-				d.getMFSNetworkSubscriptionID(), vnetResourceGroup, vnetName),
+				networkSubscriptionID, vnetResourceGroup, vnetName),
+			zoneID: fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/Microsoft.Network/privateDnsZones/%s",
+				networkSubscriptionID, zoneResourceGroup, zoneName),
 		},
 	}
 }
@@ -594,4 +604,32 @@ func newMFSPrivateEndpointConflict(privateEndpoint *armnetwork.PrivateEndpoint, 
 		target = "no private link service"
 	}
 	return status.Errorf(codes.FailedPrecondition, "%s connects to %s, not to file share %s: the driver did not change it, delete or rename that private endpoint", endpoint, target, id)
+}
+
+// ensureMFSPrivateDNSZoneGroup puts the private endpoint in the private DNS zone, so that the host name of the file
+// share resolves to the private IP address in the linked VNet. The DNS zone group is a child of the private endpoint
+// that ensureMFSPrivateEndpoint returned. It is written on every call, as classic does: the driver created the private
+// endpoint and its group, the request says all of the group, and an existing group with the same content is no change.
+func (d *fileSharesResourceProvider) ensureMFSPrivateDNSZoneGroup(ctx context.Context, network *mfsNetwork, id MFSVolumeID, endpoint mfsPrivateEndpointRef) error {
+	factory, err := d.getMFSNetworkClientFactory()
+	if err != nil {
+		return newMFSStatusError(codes.Internal, fmt.Sprintf("failed to get network client: %v", err), id.String(), "")
+	}
+	dns := network.dns
+	what := fmt.Sprintf("DNS zone group %s of %s", mfsPrivateDNSZoneGroupName, endpoint)
+
+	klog.V(2).Infof("begin to create %s for private DNS zone %s in resource group %s", what, dns.zoneName, dns.zoneResourceGroup)
+	start := time.Now()
+	if _, err := factory.GetPrivateDNSZoneGroupClient().CreateOrUpdate(ctx, endpoint.resourceGroup, endpoint.name, mfsPrivateDNSZoneGroupName, armnetwork.PrivateDNSZoneGroup{
+		Properties: &armnetwork.PrivateDNSZoneGroupPropertiesFormat{
+			PrivateDNSZoneConfigs: []*armnetwork.PrivateDNSZoneConfig{{
+				Name:       ptr.To(dns.zoneName),
+				Properties: &armnetwork.PrivateDNSZonePropertiesFormat{PrivateDNSZoneID: ptr.To(dns.zoneID)},
+			}},
+		},
+	}); err != nil {
+		return newMFSNetworkError(err, "create", what, id)
+	}
+	klog.V(2).Infof("create %s successfully in %s", what, time.Since(start).Round(time.Millisecond))
+	return nil
 }
