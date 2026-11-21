@@ -35,6 +35,7 @@ import (
 	csiMetrics "sigs.k8s.io/azurefile-csi-driver/pkg/metrics"
 	"sigs.k8s.io/azurefile-csi-driver/pkg/util"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpsnapshotclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 )
 
@@ -48,6 +49,19 @@ func (d *fileSharesResourceProvider) getFileSharesRPClientForSub(subscriptionID 
 	client, err := d.cloud.ComputeClientFactory.GetFileSharesRPClientForSub(subscriptionID)
 	if err != nil {
 		return nil, newMFSClientError("file share", subscriptionID, err)
+	}
+	return client, nil
+}
+
+// getFileSharesRPSnapshotClientForSub returns the client for snapshots of file shares of Microsoft.FileShares in a
+// subscription. The error is the gRPC error that the caller returns.
+func (d *fileSharesResourceProvider) getFileSharesRPSnapshotClientForSub(subscriptionID string) (filesharesrpsnapshotclient.Interface, error) {
+	if d.cloud == nil || d.cloud.ComputeClientFactory == nil {
+		return nil, newMFSClientError("file share snapshot", subscriptionID, fmt.Errorf("cloud or ComputeClientFactory is nil"))
+	}
+	client, err := d.cloud.ComputeClientFactory.GetFileSharesRPSnapshotClientForSub(subscriptionID)
+	if err != nil {
+		return nil, newMFSClientError("file share snapshot", subscriptionID, err)
 	}
 	return client, nil
 }
@@ -786,12 +800,51 @@ func (d *fileSharesResourceProvider) validateVolumeCapabilities(ctx context.Cont
 	return &csi.ValidateVolumeCapabilitiesResponse{Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{VolumeCapabilities: volCaps}}, nil
 }
 
-// createSnapshot and deleteSnapshot are placeholders until snapshots of a file share are implemented.
-
+// createSnapshot is a placeholder until snapshots of a file share are created.
 func (d *fileSharesResourceProvider) createSnapshot(_ context.Context, _ *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "fileSharesResourceProvider.createSnapshot is not implemented")
 }
 
-func (d *fileSharesResourceProvider) deleteSnapshot(_ context.Context, _ *csi.DeleteSnapshotRequest) (*csi.DeleteSnapshotResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "fileSharesResourceProvider.deleteSnapshot is not implemented")
+// deleteSnapshot deletes the snapshot of a file share that a snapshot ID names, and waits for the
+// delete. A snapshot that does not exist counts as deleted. As in classic, there is no lock and no check of the
+// driver capabilities.
+//
+// Differs from classic: the secrets of the request are not used. Classic deletes the snapshot through the data plane
+// when the request has secrets, and a file share of this provider has no account key for that.
+func (d *fileSharesResourceProvider) deleteSnapshot(ctx context.Context, req *csi.DeleteSnapshotRequest) (resp *csi.DeleteSnapshotResponse, returnedErr error) {
+	snapshotID := req.GetSnapshotId()
+
+	// Differs from classic: a snapshot ID that does not parse returns InvalidArgument. Classic returns success, which
+	// would let Kubernetes forget the snapshot while it stays in Azure, and is billed.
+	id, err := GetMFSInfoFromSnapshotID(snapshotID)
+	if err != nil {
+		return nil, err
+	}
+
+	mc := csiMetrics.NewCSIMetricContext("controller_delete_snapshot").WithBasicVolumeInfo(id.Share.ResourceGroup, id.Share.SubscriptionID, d.Name)
+	// Differs from classic: a snapshot that does not exist counts as a success of the operation. Classic records it as a failure.
+	defer func() {
+		mc.WithAdditionalVolumeInfo(SnapshotID, snapshotID).Observe(returnedErr == nil)
+	}()
+
+	client, err := d.getFileSharesRPSnapshotClientForSub(id.Share.SubscriptionID)
+	if err != nil {
+		return nil, err
+	}
+
+	klog.V(2).Infof("begin to delete snapshot(%s)", id)
+	start := time.Now()
+	// The service ends the delete of a snapshot that does not exist with success. A 404 means that the file share or its
+	// resource group does not exist, or that the file share is not provisioned yet, so there is no snapshot to delete.
+	// Differs from classic: a 404 that isMFSNotFound accepts is success, and each other ARM error has its own gRPC code.
+	// Classic matches the text ShareSnapshotNotFound for success and returns Internal for every other error.
+	if err := client.Delete(ctx, id.Share.ResourceGroup, id.Share.Name, id.Snapshot); err != nil {
+		if !isMFSNotFound(err) {
+			return nil, toMFSStatusError(err, id.String())
+		}
+		klog.Warningf("DeleteSnapshot(%s) failed with error(%v), return as success", id, err)
+		return &csi.DeleteSnapshotResponse{}, nil
+	}
+	klog.V(2).Infof("delete snapshot %s successfully in %s", id, time.Since(start).Round(time.Millisecond))
+	return &csi.DeleteSnapshotResponse{}, nil
 }

@@ -41,6 +41,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpclient/mock_filesharesrpclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpsnapshotclient/mock_filesharesrpsnapshotclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/mock_azclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/policy/retryrepectthrottled"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/privatednszonegroupclient/mock_privatednszonegroupclient"
@@ -69,12 +70,22 @@ var _ = ginkgo.DescribeTable("Microsoft.FileShares client helpers",
 		_, err := p.getFileSharesRPClientForSub("sub")
 		return err
 	}, "failed to get file share client for subscription sub: cloud or ComputeClientFactory is nil"),
+	ginkgo.Entry("snapshot client without a client factory", nil, func(p *fileSharesResourceProvider) error {
+		_, err := p.getFileSharesRPSnapshotClientForSub("sub")
+		return err
+	}, "failed to get file share snapshot client for subscription sub: cloud or ComputeClientFactory is nil"),
 	ginkgo.Entry("file share client that the factory cannot give", func(factory *mock_azclient.MockClientFactory) {
 		factory.EXPECT().GetFileSharesRPClientForSub("sub").Return(nil, errors.New("no client"))
 	}, func(p *fileSharesResourceProvider) error {
 		_, err := p.getFileSharesRPClientForSub("sub")
 		return err
 	}, "failed to get file share client for subscription sub: no client"),
+	ginkgo.Entry("snapshot client that the factory cannot give", func(factory *mock_azclient.MockClientFactory) {
+		factory.EXPECT().GetFileSharesRPSnapshotClientForSub("sub").Return(nil, errors.New("no client"))
+	}, func(p *fileSharesResourceProvider) error {
+		_, err := p.getFileSharesRPSnapshotClientForSub("sub")
+		return err
+	}, "failed to get file share snapshot client for subscription sub: no client"),
 )
 
 var _ = ginkgo.It("Microsoft.FileShares private endpoint client without a network client factory returns an error and does not panic", func() {
@@ -1084,6 +1095,158 @@ var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
 		_, err := deleteVolume(ctx, handle)
 		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share client for subscription other-sub: no client")))
 		expectHandleUnlocked()
+	})
+})
+
+// The mocks have no expectation beyond the ones of a case, so a call to Azure that a case does not expect fails the test.
+var _ = ginkgo.Describe("DeleteSnapshot for Microsoft.FileShares", func() {
+	// The ID has another subscription and resource group than the cloud config.
+	const (
+		shareID    = "/subscriptions/other-sub/resourceGroups/other-rg/providers/Microsoft.FileShares/fileShares/pvc-1234"
+		snapshotID = shareID + "/fileShareSnapshots/snapshot-1"
+		// The text of the error for an ID of this provider that is not a snapshot ID.
+		notSnapshotIDFormat = " is not a Microsoft.FileShares snapshot ID: expected /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.FileShares/fileShares/<name>/fileShareSnapshots/<snapshot>"
+		authorizationText   = "The client does not have authorization. File share " + snapshotID + ". Assign a role that includes Microsoft.FileShares/fileShares/* on that scope."
+	)
+
+	var ctrl *gomock.Controller
+	var d *Driver
+	var computeClientFactory *mock_azclient.MockClientFactory
+	var snapshotClient *mock_filesharesrpsnapshotclient.MockInterface
+
+	// expectClient expects one request for the snapshot client of the subscription in the ID.
+	expectClient := func() {
+		computeClientFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(snapshotClient, nil)
+	}
+	// expectDelete expects one delete of the snapshot in the ID, and returns the error of the delete.
+	expectDelete := func(err error) {
+		expectClient()
+		snapshotClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234", "snapshot-1").Return(err)
+	}
+
+	ginkgo.BeforeEach(func() {
+		ctrl = gomock.NewController(ginkgo.GinkgoT())
+		snapshotClient = mock_filesharesrpsnapshotclient.NewMockInterface(ctrl)
+		computeClientFactory = mock_azclient.NewMockClientFactory(ctrl)
+		d = NewFakeDriver()
+		d.enableMicrosoftFileShares = true
+		d.cloud = &storage.AccountRepo{ComputeClientFactory: computeClientFactory}
+		d.cloud.SubscriptionID = "cloud-sub"
+		d.cloud.ResourceGroup = "cloud-rg"
+	})
+	ginkgo.AfterEach(func() {
+		ctrl.Finish()
+	})
+
+	// The first row is the plain call. The others check that the request of the call, and not another source, decides
+	// the subscription, the resource group, and the names, whatever the case of the provider and the type is, and
+	// that the secrets of the request change nothing.
+	ginkgo.DescribeTable("deletes the snapshot that the ID names, and returns success",
+		func(ctx context.Context, req *csi.DeleteSnapshotRequest) {
+			expectDelete(nil)
+
+			resp, err := d.DeleteSnapshot(ctx, req)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(&csi.DeleteSnapshotResponse{}))
+		},
+		ginkgo.Entry("the ID", &csi.DeleteSnapshotRequest{SnapshotId: snapshotID}),
+		ginkgo.Entry("an ID with the provider and the types in another case", &csi.DeleteSnapshotRequest{
+			SnapshotId: "/subscriptions/other-sub/resourceGroups/other-rg/providers/microsoft.fileshares/FILESHARES/pvc-1234/FileShareSnapshots/snapshot-1"}),
+		ginkgo.Entry("a request with secrets", &csi.DeleteSnapshotRequest{
+			SnapshotId: snapshotID, Secrets: map[string]string{"accountName": "account", "accountKey": "key"}}),
+	)
+
+	// The service ends the delete of a snapshot that does not exist with success, so this 404 is a file share or a
+	// resource group that is gone, and the snapshot is gone with it. A 404 with another code is success too: only the
+	// codes of a denial, a policy, and a lock are not.
+	ginkgo.DescribeTable("returns success when the delete returns 404",
+		func(ctx context.Context, err error) {
+			expectDelete(err)
+
+			resp, deleteErr := d.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: snapshotID})
+			gomega.Expect(deleteErr).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(&csi.DeleteSnapshotResponse{}))
+		},
+		// The first two are the codes that a live DELETE returned.
+		ginkgo.Entry("the file share does not exist", newTestARMError(http.StatusNotFound, "ParentResourceNotFound",
+			"Failed to perform 'delete' on resource(s) of type 'fileShares/fileShareSnapshots', because the parent resource could not be found.")),
+		ginkgo.Entry("the resource group does not exist", newTestARMError(http.StatusNotFound, "ResourceGroupNotFound",
+			"Resource group 'other-rg' could not be found.")),
+		// This is the code that a live GET of a deleted snapshot returned, and the delete may return it too.
+		ginkgo.Entry("the service code of a resource that is not found", newTestARMError(http.StatusNotFound, "-2134347772",
+			"Resource not found.")),
+		ginkgo.Entry("a code that no rule names", newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found.")),
+	)
+
+	// A failed delete must not be success. Kubernetes would drop the VolumeSnapshotContent, and the snapshot would stay in Azure, billed.
+	ginkgo.DescribeTable("returns the error of a delete that fails, and not success",
+		func(ctx context.Context, err error, expected error) {
+			expectDelete(err)
+
+			resp, deleteErr := d.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: snapshotID})
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(deleteErr).To(gomega.Equal(expected))
+		},
+		ginkgo.Entry("403 for a missing permission", newTestARMError(http.StatusForbidden, "AuthorizationFailed", "The client does not have authorization."),
+			status.Error(codes.PermissionDenied, authorizationText)),
+		// This 404 is a denial, and it must not count as a snapshot that is gone.
+		ginkgo.Entry("404 for a missing permission", newTestARMError(http.StatusNotFound, "AuthorizationFailed", "The client does not have authorization."),
+			status.Error(codes.PermissionDenied, authorizationText)),
+		ginkgo.Entry("404 for a resource lock", newTestARMError(http.StatusNotFound, "ScopeLocked", "The scope is locked."),
+			status.Error(codes.FailedPrecondition, "The scope is locked. File share "+snapshotID+". "+lockHint)),
+		ginkgo.Entry("404 for an Azure Policy denial", newTestARMError(http.StatusNotFound, "RequestDisallowedByPolicy", "Resource was disallowed by policy."),
+			status.Error(codes.FailedPrecondition, "Resource was disallowed by policy. File share "+snapshotID+". "+policyHint)),
+		ginkgo.Entry("429 for throttling", newTestARMError(http.StatusTooManyRequests, "TooManyRequests", "Too many requests."),
+			status.Error(codes.Unavailable, "Too many requests. File share "+snapshotID+".")),
+		// azclient turns a 429 into this error, which is not a ResponseError, also on a status poll.
+		ginkgo.Entry("the throttling error of azclient", retryrepectthrottled.ErrTooManyRequest,
+			status.Error(codes.Unavailable, "throttled due to too many requests. File share "+snapshotID+".")),
+		ginkgo.Entry("500", newTestARMError(http.StatusInternalServerError, "InternalServerError", "Something failed."),
+			status.Error(codes.Internal, "Something failed. File share "+snapshotID+".")),
+	)
+
+	// The mock returns the error of the context that the delete receives, so a delete that does not get the context of
+	// the call cannot end with a deadline error.
+	ginkgo.It("passes the context of the call to the delete, so that a deadline ends the wait", func(ctx context.Context) {
+		expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+		defer cancel()
+		expectClient()
+		snapshotClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234", "snapshot-1").DoAndReturn(
+			func(callCtx context.Context, _, _, _ string) error { return callCtx.Err() })
+
+		resp, err := d.DeleteSnapshot(expired, &csi.DeleteSnapshotRequest{SnapshotId: snapshotID})
+		gomega.Expect(resp).To(gomega.BeNil())
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.DeadlineExceeded, "context deadline exceeded. File share "+snapshotID+".")))
+	})
+
+	// Classic returns success for an ID that it cannot parse. Success would make Kubernetes forget the snapshot and leave it in Azure.
+	// An ID with a segment of ".." must not get a client: the ARM client cleans the path, so a snapshot named ".." would
+	// make it send a delete of the file share, which has no ownership check on this path.
+	ginkgo.DescribeTable("returns InvalidArgument for an ID of this provider that is not a snapshot ID, and calls nothing",
+		func(ctx context.Context, id string, expectedMessage string) {
+			resp, err := d.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: id})
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument, expectedMessage)))
+		},
+		ginkgo.Entry("an ID with a suffix", snapshotID+"#suffix",
+			"snapshot ID "+snapshotID+"#suffix has a format that this driver version does not support: update the driver"),
+		ginkgo.Entry("the ID of a file share", shareID, fmt.Sprintf("snapshot ID %q%s", shareID, notSnapshotIDFormat)),
+		ginkgo.Entry("an ID that names the provider and no resource",
+			"/subscriptions/other-sub/providers/Microsoft.FileShares/garbage",
+			fmt.Sprintf("snapshot ID %q%s", "/subscriptions/other-sub/providers/Microsoft.FileShares/garbage", notSnapshotIDFormat)),
+		ginkgo.Entry("an ID of a snapshot with a child resource", snapshotID+"/children/x", fmt.Sprintf("snapshot ID %q%s", snapshotID+"/children/x", notSnapshotIDFormat)),
+		ginkgo.Entry("a snapshot named ..", shareID+"/fileShareSnapshots/..", fmt.Sprintf("snapshot ID %q%s", shareID+"/fileShareSnapshots/..", notSnapshotIDFormat)),
+		ginkgo.Entry("a file share named ..",
+			"/subscriptions/other-sub/resourceGroups/other-rg/providers/Microsoft.FileShares/fileShares/../fileShareSnapshots/snapshot-1",
+			fmt.Sprintf("snapshot ID %q%s", "/subscriptions/other-sub/resourceGroups/other-rg/providers/Microsoft.FileShares/fileShares/../fileShareSnapshots/snapshot-1", notSnapshotIDFormat)),
+	)
+
+	ginkgo.It("stops before the delete when there is no snapshot client for the subscription", func(ctx context.Context) {
+		computeClientFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(nil, errors.New("no client"))
+
+		resp, err := d.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: snapshotID})
+		gomega.Expect(resp).To(gomega.BeNil())
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share snapshot client for subscription other-sub: no client")))
 	})
 })
 

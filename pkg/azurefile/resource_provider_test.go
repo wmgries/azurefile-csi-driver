@@ -26,10 +26,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const (
-	mfsTestShareID    = "/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z"
-	mfsTestSnapshotID = mfsTestShareID + "/fileShareSnapshots/s"
-)
+const mfsTestShareID = "/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z"
 
 var _ = ginkgo.Describe("getResourceProvider", func() {
 	ginkgo.It("selects the storage provider for a Microsoft.Storage resource ID, even with the gate on", func() {
@@ -97,10 +94,6 @@ var _ = ginkgo.DescribeTable("an MFS request reaches the fileSharesResourceProvi
 		_, err := d.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{SourceVolumeId: mfsTestShareID})
 		return err
 	}, "fileSharesResourceProvider.createSnapshot is not implemented"),
-	ginkgo.Entry("DeleteSnapshot", func(ctx context.Context, d *Driver) error {
-		_, err := d.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{SnapshotId: mfsTestSnapshotID})
-		return err
-	}, "fileSharesResourceProvider.deleteSnapshot is not implemented"),
 )
 
 // The driver has no cloud, so a provider that ran would return another error, or stop on the missing client.
