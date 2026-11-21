@@ -46,6 +46,18 @@ func newTestARMError(statusCode int, errorCode, message string) error {
 	return runtime.NewResponseErrorWithErrorCode(resp, errorCode)
 }
 
+// newTestRawARMError returns the error that the SDK builds from the body of a response, as it does for a GET: an error
+// object with no operation envelope, with the code that the SDK finds in the body.
+func newTestRawARMError(statusCode int, body string) error {
+	resp := &http.Response{
+		StatusCode: statusCode,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader(body)),
+		Request:    &http.Request{Method: http.MethodGet, URL: &url.URL{Scheme: "https", Host: "management.azure.com", Path: "/test"}},
+	}
+	return runtime.NewResponseError(resp)
+}
+
 // A 404 is a missing resource unless its error code is a higher priority one, because a caller takes a missing resource
 // for a reason to create it.
 func TestIsMFSNotFound(t *testing.T) {
@@ -113,6 +125,13 @@ func TestToMFSStatusError(t *testing.T) {
 			err:         newTestARMError(http.StatusConflict, "-2131750909", "Maximum number of FileShare resources in a subscription has been exceeded. Current count: 5, Limit: 5"),
 			wantCode:    codes.ResourceExhausted,
 			wantMessage: "Maximum number of FileShare resources in a subscription has been exceeded. Current count: 5, Limit: 5. File share " + resourceID + ". Delete file shares that are not used, or use another subscription.",
+		},
+		{
+			// The message is the one that the service source writes for the limit, in ResourceLimitsValidator.
+			name:        "snapshot limit reached",
+			err:         newTestARMError(http.StatusConflict, "-2131750908", "Maximum number of FileShareSnapshot resources for a File Share has been exceeded. Current count: 200, Limit: 200"),
+			wantCode:    codes.ResourceExhausted,
+			wantMessage: "Maximum number of FileShareSnapshot resources for a File Share has been exceeded. Current count: 200, Limit: 200. File share " + resourceID + ". Delete snapshots of this file share that are not used.",
 		},
 		{
 			// The response body of a live test, for a file share with a private endpoint connection.

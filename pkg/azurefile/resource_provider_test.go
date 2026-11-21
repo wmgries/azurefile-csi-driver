@@ -26,8 +26,6 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-const mfsTestShareID = "/subscriptions/x/resourceGroups/y/providers/Microsoft.FileShares/fileShares/z"
-
 var _ = ginkgo.Describe("getResourceProvider", func() {
 	ginkgo.It("selects the storage provider for a Microsoft.Storage resource ID, even with the gate on", func() {
 		d := NewFakeDriver()
@@ -79,21 +77,6 @@ var _ = ginkgo.DescribeTable("getResourceProviderForCreate",
 		status.Error(codes.InvalidArgument, "resourceProvider Microsoft.FileShares is not enabled: use the --enable-microsoft-fileshares driver option to enable it")),
 	ginkgo.Entry("another value is left to the classic parameter switch", true,
 		map[string]string{"resourceProvider": "other"}, nil, false, nil),
-)
-
-// Temporary: remove each entry when its fileSharesResourceProvider method is implemented, because the tests of that implementation then cover the routing.
-var _ = ginkgo.DescribeTable("an MFS request reaches the fileSharesResourceProvider method with the same name",
-	func(ctx context.Context, call func(ctx context.Context, d *Driver) error, expectedMessage string) {
-		d := NewFakeDriver()
-		d.enableMicrosoftFileShares = true
-		err := call(ctx, d)
-		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Unimplemented))
-		gomega.Expect(status.Convert(err).Message()).To(gomega.Equal(expectedMessage))
-	},
-	ginkgo.Entry("CreateSnapshot", func(ctx context.Context, d *Driver) error {
-		_, err := d.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{SourceVolumeId: mfsTestShareID})
-		return err
-	}, "fileSharesResourceProvider.createSnapshot is not implemented"),
 )
 
 // The driver has no cloud, so a provider that ran would return another error, or stop on the missing client.

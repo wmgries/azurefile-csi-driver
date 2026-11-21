@@ -29,6 +29,7 @@ import (
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 
@@ -800,9 +801,178 @@ func (d *fileSharesResourceProvider) validateVolumeCapabilities(ctx context.Cont
 	return &csi.ValidateVolumeCapabilitiesResponse{Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{VolumeCapabilities: volCaps}}, nil
 }
 
-// createSnapshot is a placeholder until snapshots of a file share are created.
-func (d *fileSharesResourceProvider) createSnapshot(_ context.Context, _ *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "fileSharesResourceProvider.createSnapshot is not implemented")
+// parseMFSSnapshotParameters returns the metadata of a snapshot from the parameters of a CreateSnapshot request. It
+// follows the loop of the classic createSnapshot, with the same messages for a parameter that is not known and for
+// metadata that is not valid. The result is nil when there is no metadata.
+func parseMFSSnapshotParameters(parameters map[string]string) (map[string]*string, error) {
+	var metadata map[string]*string
+	hasMetadata := false
+	for k, v := range parameters {
+		switch strings.ToLower(k) {
+		case useDataPlaneAPIField:
+			// Differs from classic: the parameter is rejected for every value. Classic accepts it, and also uses the
+			// data plane when the request has secrets. Microsoft.FileShares is managed through Azure Resource Manager
+			// only, so the secrets of the request are not used either.
+			return nil, status.Errorf(codes.InvalidArgument, "parameter %q is not supported for a %s volume: %s manages snapshots through Azure Resource Manager only, remove the parameter",
+				k, microsoftFileShares, microsoftFileShares)
+		case metadataField:
+			// Differs from classic: two spellings of the parameter are an error. Classic keeps the one that the map
+			// iteration visits last, so the same request can send different metadata.
+			if hasMetadata {
+				return nil, status.Errorf(codes.InvalidArgument, "the parameter %s is set more than once, in different spellings: keep one", metadataField)
+			}
+			hasMetadata = true
+			// Differs from classic: the key "initiator" is not reserved. Classic keeps the snapshot name in that
+			// key, and the snapshot of this provider has its name in its resource ID.
+			pairs, err := ConvertTagsToMap(v, "")
+			if err != nil {
+				return nil, status.Errorf(codes.InvalidArgument, "invalid %s in snapshot storage class: %v", metadataField, err)
+			}
+			if len(pairs) > 0 {
+				metadata = make(map[string]*string, len(pairs))
+				for key, value := range pairs {
+					metadata[key] = to.Ptr(value)
+				}
+			}
+		default:
+			return nil, status.Errorf(codes.InvalidArgument, "invalid parameter %q in storage class", k)
+		}
+	}
+	return metadata, nil
+}
+
+// newMFSSnapshotID returns the ID of the snapshot with this name in the file share. A name that the snapshot ID
+// parser does not accept returns InvalidArgument before any call. The service does not check the name, and the ARM
+// client cleans the path of its request, so a snapshot named ".." would send the PUT to the file share itself.
+// Such a snapshot could not be deleted either, because the parser rejects its ID.
+//
+// Differs from classic: the snapshot ID is the resource ID of the snapshot, which has the name of the request.
+// Classic keeps the name in the metadata key "initiator", so any name works, and its ID is
+// <volume>#<snapshot time>#<subscription>.
+func newMFSSnapshotID(share MFSVolumeID, name string) (*MFSSnapshotID, error) {
+	id := MFSSnapshotID{Share: share, Snapshot: name}
+	if _, err := GetMFSInfoFromSnapshotID(id.String()); err != nil {
+		return nil, status.Errorf(codes.InvalidArgument,
+			`snapshot name %q is not valid for a %s snapshot: use one name that is not "." or "..", has no "/" or "#", and has no spaces at either end`, name, microsoftFileShares)
+	}
+	return &id, nil
+}
+
+// createSnapshot creates a snapshot of the file share that the source volume handle names, or
+// returns the snapshot of this name when the file share has it already. The steps follow the classic createSnapshot:
+// check the request, parse the parameters, start the metric, look for the snapshot, create it, and return it. As in
+// classic, there is no lock and no check of the driver capabilities. A second create of the same name at the same
+// time ends with one snapshot in the file share, because the service keeps one snapshot for a name within a file share.
+//
+// The snapshot ID is the resource ID of the snapshot. The initiator of the snapshot is the volume handle: the driver
+// does not know the resource ID of the AKS cluster, and the service does not accept another value for the same
+// snapshot later, so the value must not change.
+//
+// The size is the size of the file share when this call reads it, for a new snapshot and for one that exists. The
+// snapshot has no size of its own, so a retry after the file share was resized returns the new size.
+// Differs from classic: classic reads the size of the snapshot, and uses the quota of the file share only when that
+// size is 0.
+func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *csi.CreateSnapshotRequest) (resp *csi.CreateSnapshotResponse, returnedErr error) {
+	sourceVolumeID := req.GetSourceVolumeId()
+	snapshotName := req.GetName()
+	if len(snapshotName) == 0 {
+		return nil, status.Error(codes.InvalidArgument, "Snapshot name must be provided")
+	}
+
+	// Differs from classic: a source volume handle that does not parse returns InvalidArgument. Classic returns Internal.
+	shareID, err := GetMFSFileShareInfo(sourceVolumeID)
+	if err != nil {
+		return nil, err
+	}
+	metadata, err := parseMFSSnapshotParameters(req.GetParameters())
+	if err != nil {
+		return nil, err
+	}
+	snapshotID, err := newMFSSnapshotID(*shareID, snapshotName)
+	if err != nil {
+		return nil, err
+	}
+
+	mc := csiMetrics.NewCSIMetricContext("controller_create_snapshot").WithBasicVolumeInfo(shareID.ResourceGroup, shareID.SubscriptionID, d.Name)
+	defer func() {
+		mc.WithAdditionalVolumeInfo(SourceResourceID, sourceVolumeID, SnapshotName, snapshotName).Observe(returnedErr == nil)
+	}()
+
+	// The file share is read first. A 404 for the snapshot cannot tell a file share that does not exist from a snapshot
+	// that does not, and the size of the snapshot comes from the file share.
+	// Differs from classic: a source volume that does not exist returns NotFound, and each error has its own gRPC
+	// code. Classic returns Internal for these errors, and it lists the file shares of the account, and not the one
+	// snapshot, to find a snapshot of this name.
+	shareClient, err := d.getFileSharesRPClientForSub(shareID.SubscriptionID)
+	if err != nil {
+		return nil, err
+	}
+	share, err := shareClient.Get(ctx, shareID.ResourceGroup, shareID.Name)
+	if err != nil {
+		return nil, toMFSStatusError(err, shareID.String())
+	}
+	if share == nil || share.Properties == nil {
+		return nil, status.Errorf(codes.Internal, "file share %s has no properties", shareID)
+	}
+	// A size of 0 means that the size is not known, in the CSI spec.
+	sizeBytes := util.GiBToBytes(int64(ptr.Deref(share.Properties.ProvisionedStorageGiB, 0)))
+
+	snapshotClient, err := d.getFileSharesRPSnapshotClientForSub(shareID.SubscriptionID)
+	if err != nil {
+		return nil, err
+	}
+	// Only a missing snapshot leads to a create. A read that returns no error returns the snapshot, and a result that
+	// is empty is an error of the response, so that no PUT follows a read that did not say 404.
+	snapshot, err := snapshotClient.Get(ctx, shareID.ResourceGroup, shareID.Name, snapshotName)
+	if err == nil {
+		klog.V(2).Infof("snapshot(%s) already exists", snapshotID)
+		return newMFSCreateSnapshotResponse(snapshot, *snapshotID, sourceVolumeID, sizeBytes)
+	}
+	if !isMFSNotFound(err) {
+		return nil, toMFSStatusError(err, snapshotID.String())
+	}
+
+	klog.V(2).Infof("begin to create snapshot(%s)", snapshotID)
+	start := time.Now()
+	// Differs from classic: the driver does not switch to the data plane when ARM throttles. The error is Unavailable,
+	// and the sidecar tries again.
+	snapshot, err = snapshotClient.CreateOrUpdate(ctx, shareID.ResourceGroup, shareID.Name, snapshotName, armfileshares.FileShareSnapshot{
+		Properties: &armfileshares.FileShareSnapshotProperties{InitiatorID: to.Ptr(shareID.String()), Metadata: metadata},
+	})
+	if err != nil {
+		return nil, toMFSStatusError(err, snapshotID.String())
+	}
+	klog.V(2).Infof("created snapshot %s in %s", snapshotID, time.Since(start).Round(time.Millisecond))
+	return newMFSCreateSnapshotResponse(snapshot, *snapshotID, sourceVolumeID, sizeBytes)
+}
+
+// newMFSCreateSnapshotResponse returns the response for a snapshot. The creation time is its snapshot time, and it
+// must be a time that a protobuf timestamp can hold: the service writes seven fractional digits, and Go also parses
+// a year that protobuf does not. A snapshot with no usable snapshot time returns an error. A snapshot that a create
+// returned exists then, and the next call returns it if the service gives it a usable time by then.
+func newMFSCreateSnapshotResponse(snapshot *armfileshares.FileShareSnapshot, id MFSSnapshotID, sourceVolumeID string, sizeBytes int64) (*csi.CreateSnapshotResponse, error) {
+	if snapshot == nil || snapshot.Properties == nil || snapshot.Properties.SnapshotTime == nil {
+		return nil, status.Errorf(codes.Internal, "snapshot %s has no snapshot time", id)
+	}
+	creationTime, err := time.Parse(time.RFC3339Nano, *snapshot.Properties.SnapshotTime)
+	if err != nil {
+		return nil, status.Errorf(codes.Internal, "snapshot %s has a snapshot time that is not valid: %v", id, err)
+	}
+	timestamp := timestamppb.New(creationTime)
+	// The message does not repeat the error of the protobuf library, which spells its prefix with a no-break space.
+	if timestamp.CheckValid() != nil {
+		return nil, status.Errorf(codes.Internal, "snapshot %s has a snapshot time that is not valid: %s is outside the range from 0001-01-01 to 9999-12-31", id, *snapshot.Properties.SnapshotTime)
+	}
+	return &csi.CreateSnapshotResponse{
+		Snapshot: &csi.Snapshot{
+			SizeBytes:      sizeBytes,
+			SnapshotId:     id.String(),
+			SourceVolumeId: sourceVolumeID,
+			CreationTime:   timestamp,
+			// The snapshot is ready when the create ends.
+			ReadyToUse: true,
+		},
+	}, nil
 }
 
 // deleteSnapshot deletes the snapshot of a file share that a snapshot ID names, and waits for the

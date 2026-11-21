@@ -38,6 +38,7 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpclient/mock_filesharesrpclient"
@@ -1095,6 +1096,516 @@ var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
 		_, err := deleteVolume(ctx, handle)
 		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share client for subscription other-sub: no client")))
 		expectHandleUnlocked()
+	})
+})
+
+// The mocks have no expectation beyond the ones of a case, so a call to Azure that a case does not expect fails the test.
+var _ = ginkgo.Describe("CreateSnapshot for Microsoft.FileShares", func() {
+	// The ID has another subscription and resource group than the cloud config.
+	const (
+		shareID      = "/subscriptions/other-sub/resourceGroups/other-rg/providers/Microsoft.FileShares/fileShares/pvc-1234"
+		snapshotName = "snapshot-3b1d6c1e-9a47-4f0e-8d55-2f3a1c7e9b10"
+		snapshotID   = shareID + "/fileShareSnapshots/" + snapshotName
+		// The service writes the snapshot time with seven digits, as it did in a live test.
+		snapshotTime = "2026-11-21T16:18:00.0000000Z"
+		// The text of the error for a volume handle that is of this provider and is not a file share ID.
+		notShareIDFormat  = " is not a Microsoft.FileShares volume ID: expected /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.FileShares/fileShares/<name>"
+		invalidNameFormat = " is not valid for a Microsoft.FileShares snapshot: use one name that is not \".\" or \"..\", has no \"/\" or \"#\", and has no spaces at either end"
+		authorizationText = "The client does not have authorization. File share " + snapshotID + ". Assign a role that includes Microsoft.FileShares/fileShares/* on that scope."
+	)
+	creationTime := timestamppb.New(time.Date(2026, time.November, 21, 16, 18, 0, 0, time.UTC))
+	missingSnapshot := newTestARMError(http.StatusNotFound, "-2134347772", "Resource not found.")
+	existingSnapshot := &armfileshares.FileShareSnapshot{Properties: &armfileshares.FileShareSnapshotProperties{SnapshotTime: to.Ptr(snapshotTime)}}
+	// The body of a live GET of a snapshot that was deleted: a plain error object, with the code of the service.
+	liveMissingBody := fmt.Sprintf(`{"error":{"code":"-2134347772","message":"Resource '%s' not found.","target":"InvalidResource","details":null,"additionalInfo":[]}}`, snapshotID)
+
+	type ctxKey struct{}
+	var ctrl *gomock.Controller
+	var d *Driver
+	var computeClientFactory *mock_azclient.MockClientFactory
+	var shareClient *mock_filesharesrpclient.MockInterface
+	var snapshotClient *mock_filesharesrpsnapshotclient.MockInterface
+
+	// Every call of a case gets the context of the request, and the mocks accept no other context.
+	callContext := func(ctx context.Context) context.Context { return context.WithValue(ctx, ctxKey{}, "request") }
+	requestContext := gomock.Cond(func(c context.Context) bool { return c.Value(ctxKey{}) == "request" })
+
+	shareWithSize := func(gib *int32) *armfileshares.FileShare {
+		return &armfileshares.FileShare{Properties: &armfileshares.FileShareProperties{ProvisionedStorageGiB: gib}}
+	}
+	// The calls of a request in the order of the driver: the client of the file share and the file share, then the client
+	// of the snapshots and the snapshot. They return the calls, so that a case can check the order of the calls after them.
+	expectShareClient := func() *gomock.Call {
+		return computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(shareClient, nil)
+	}
+	expectShare := func(share *armfileshares.FileShare, err error) *gomock.Call {
+		return shareClient.EXPECT().Get(requestContext, "other-rg", "pvc-1234").Return(share, err).Call
+	}
+	expectSnapshotClient := func() *gomock.Call {
+		return computeClientFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(snapshotClient, nil)
+	}
+	expectSnapshot := func(snapshot *armfileshares.FileShareSnapshot, err error) *gomock.Call {
+		return snapshotClient.EXPECT().Get(requestContext, "other-rg", "pvc-1234", snapshotName).Return(snapshot, err).Call
+	}
+	expectCreate := func(metadata map[string]*string, result *armfileshares.FileShareSnapshot, err error) *gomock.Call {
+		return snapshotClient.EXPECT().CreateOrUpdate(requestContext, "other-rg", "pvc-1234", snapshotName, armfileshares.FileShareSnapshot{
+			Properties: &armfileshares.FileShareSnapshotProperties{InitiatorID: to.Ptr(shareID), Metadata: metadata},
+		}).Return(result, err).Call
+	}
+	response := func(sourceVolumeID string, sizeBytes int64) *csi.CreateSnapshotResponse {
+		return &csi.CreateSnapshotResponse{Snapshot: &csi.Snapshot{
+			SizeBytes: sizeBytes, SnapshotId: snapshotID, SourceVolumeId: sourceVolumeID, CreationTime: creationTime, ReadyToUse: true,
+		}}
+	}
+	request := func(parameters map[string]string) *csi.CreateSnapshotRequest {
+		return &csi.CreateSnapshotRequest{SourceVolumeId: shareID, Name: snapshotName, Parameters: parameters}
+	}
+	createSnapshot := func(ctx context.Context, req *csi.CreateSnapshotRequest) (*csi.CreateSnapshotResponse, error) {
+		return d.CreateSnapshot(callContext(ctx), req)
+	}
+
+	ginkgo.BeforeEach(func() {
+		ctrl = gomock.NewController(ginkgo.GinkgoT())
+		shareClient = mock_filesharesrpclient.NewMockInterface(ctrl)
+		snapshotClient = mock_filesharesrpsnapshotclient.NewMockInterface(ctrl)
+		computeClientFactory = mock_azclient.NewMockClientFactory(ctrl)
+		d = NewFakeDriver()
+		d.enableMicrosoftFileShares = true
+		d.cloud = &storage.AccountRepo{ComputeClientFactory: computeClientFactory}
+		d.cloud.SubscriptionID = "cloud-sub"
+		d.cloud.ResourceGroup = "cloud-rg"
+	})
+	ginkgo.AfterEach(func() {
+		ctrl.Finish()
+	})
+
+	// The calls come in this order, with the file share before the snapshot, and the create after the read (catches: a
+	// create before the check, which would send a PUT for a snapshot that exists, and a call with the values of the cloud
+	// config). The PUT has the volume handle as its initiator, and the metadata of the request and nothing else. The
+	// response has the whole snapshot: the ID, the source volume ID as the request had it, the size of the file share,
+	// and the time of the snapshot.
+	ginkgo.DescribeTable("creates the snapshot when the file share has none, and returns it",
+		func(ctx context.Context, req *csi.CreateSnapshotRequest, expectedMetadata map[string]*string) {
+			gomock.InOrder(
+				expectShareClient(),
+				expectShare(shareWithSize(to.Ptr(int32(32))), nil),
+				expectSnapshotClient(),
+				expectSnapshot(nil, missingSnapshot),
+				expectCreate(expectedMetadata, existingSnapshot, nil),
+			)
+
+			// The source volume ID of the request is read before the call, so that a call that changes the request cannot change the expected value.
+			sourceVolumeID := req.GetSourceVolumeId()
+			resp, err := createSnapshot(ctx, req)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(response(sourceVolumeID, 34359738368)))
+		},
+		ginkgo.Entry("no parameters", request(nil), nil),
+		ginkgo.Entry("an empty metadata parameter, which sends no metadata", request(map[string]string{"metadata": ""}), nil),
+		ginkgo.Entry("metadata, with spaces around the keys and the values", request(map[string]string{"metadata": "team=storage, owner = me"}),
+			map[string]*string{"team": to.Ptr("storage"), "owner": to.Ptr("me")}),
+		ginkgo.Entry("the name of the metadata parameter in another case", request(map[string]string{"METADATA": "team=storage"}),
+			map[string]*string{"team": to.Ptr("storage")}),
+		// Classic reserves this key for the snapshot name. This provider does not write it, so it is a key like any other.
+		ginkgo.Entry("the metadata key that classic reserves", request(map[string]string{"metadata": "initiator=me"}),
+			map[string]*string{"initiator": to.Ptr("me")}),
+		// Classic uses the data plane when the request has secrets. This provider ignores them.
+		ginkgo.Entry("a request with secrets", &csi.CreateSnapshotRequest{SourceVolumeId: shareID, Name: snapshotName,
+			Secrets: map[string]string{"accountName": "account", "accountKey": "key"}}, nil),
+		// The initiator is the volume handle in its canonical form, and the response has the source volume ID of the request.
+		ginkgo.Entry("a source volume ID with the provider and the type in another case", &csi.CreateSnapshotRequest{
+			SourceVolumeId: "/subscriptions/other-sub/resourceGroups/other-rg/providers/microsoft.fileshares/FILESHARES/pvc-1234", Name: snapshotName}, nil),
+	)
+
+	// The snapshot that the file share has is returned as it is stored: its initiator and its metadata are not compared
+	// with the request, and nothing is written (catches: a PUT for a snapshot that exists, which the service refuses when
+	// the initiator differs). The source volume ID of the response is the one of the request, also on this path (catches: a
+	// response that has the canonical ID only when the snapshot is new).
+	ginkgo.DescribeTable("returns the snapshot that the file share has, and creates nothing",
+		func(ctx context.Context, sourceVolumeID string, stored *armfileshares.FileShareSnapshot) {
+			gomock.InOrder(
+				expectShareClient(),
+				expectShare(shareWithSize(to.Ptr(int32(32))), nil),
+				expectSnapshotClient(),
+				expectSnapshot(stored, nil),
+			)
+
+			resp, err := createSnapshot(ctx, &csi.CreateSnapshotRequest{SourceVolumeId: sourceVolumeID, Name: snapshotName,
+				Parameters: map[string]string{"metadata": "team=storage"}})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(response(sourceVolumeID, 34359738368)))
+		},
+		ginkgo.Entry("a snapshot of the same request", shareID, existingSnapshot),
+		ginkgo.Entry("a snapshot with another initiator and other metadata, and a source volume ID in another case",
+			"/subscriptions/other-sub/resourceGroups/other-rg/providers/microsoft.fileshares/FILESHARES/pvc-1234",
+			&armfileshares.FileShareSnapshot{Properties: &armfileshares.FileShareSnapshotProperties{
+				InitiatorID:  to.Ptr("/subscriptions/other-sub/resourceGroups/other-rg/providers/Microsoft.ContainerService/managedClusters/cluster"),
+				Metadata:     map[string]*string{"stored": to.Ptr("value")},
+				SnapshotTime: to.Ptr(snapshotTime)}}),
+	)
+
+	// The size is the size of the file share when the call reads it, for a new snapshot and for one that exists (catches: a
+	// size that is fixed or read on one path only, and the size of a request that has none). A size of 0 is "not known" in
+	// the CSI spec, and it does not fail the call. A snapshot has no size of its own, so a retry after a resize returns the new size.
+	ginkgo.DescribeTable("returns the size of the file share",
+		func(ctx context.Context, gib *int32, viaCreate bool, expectedBytes int64) {
+			expectShareClient()
+			expectShare(shareWithSize(gib), nil)
+			expectSnapshotClient()
+			if viaCreate {
+				expectSnapshot(nil, missingSnapshot)
+				expectCreate(nil, existingSnapshot, nil)
+			} else {
+				expectSnapshot(existingSnapshot, nil)
+			}
+
+			resp, err := createSnapshot(ctx, request(nil))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(response(shareID, expectedBytes)))
+		},
+		ginkgo.Entry("100 GiB, for a snapshot that exists", to.Ptr(int32(100)), false, int64(107374182400)),
+		ginkgo.Entry("100 GiB, for a new snapshot", to.Ptr(int32(100)), true, int64(107374182400)),
+		ginkgo.Entry("a file share with no size, for a snapshot that exists", nil, false, int64(0)),
+		ginkgo.Entry("a file share with no size, for a new snapshot", nil, true, int64(0)),
+	)
+
+	// The creation time is the snapshot time with its fractional seconds. The first value is the one of the live test, and
+	// the second has digits that a time truncated to the second would lose (catches: a creation time without nanoseconds).
+	ginkgo.DescribeTable("returns the time of the snapshot, with its fractional seconds",
+		func(ctx context.Context, snapshotTimeText string, viaCreate bool, expected *timestamppb.Timestamp) {
+			snapshot := &armfileshares.FileShareSnapshot{Properties: &armfileshares.FileShareSnapshotProperties{SnapshotTime: to.Ptr(snapshotTimeText)}}
+			expectShareClient()
+			expectShare(shareWithSize(to.Ptr(int32(32))), nil)
+			expectSnapshotClient()
+			if viaCreate {
+				expectSnapshot(nil, missingSnapshot)
+				expectCreate(nil, snapshot, nil)
+			} else {
+				expectSnapshot(snapshot, nil)
+			}
+
+			want := response(shareID, 34359738368)
+			want.Snapshot.CreationTime = expected
+			resp, err := createSnapshot(ctx, request(nil))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(want))
+		},
+		ginkgo.Entry("the time of the live test, for a snapshot that exists", snapshotTime, false, creationTime),
+		ginkgo.Entry("the time of the live test, for a new snapshot", snapshotTime, true, creationTime),
+		ginkgo.Entry("a time with 123456700 nanoseconds, for a snapshot that exists", "2026-11-21T16:18:00.1234567Z", false,
+			timestamppb.New(time.Date(2026, time.November, 21, 16, 18, 0, 123456700, time.UTC))),
+		ginkgo.Entry("a time with 123456700 nanoseconds, for a new snapshot", "2026-11-21T16:18:00.1234567Z", true,
+			timestamppb.New(time.Date(2026, time.November, 21, 16, 18, 0, 123456700, time.UTC))),
+	)
+
+	// A snapshot with no usable time must not be returned with a made up time. The time 0000-01-01 is one that Go parses and
+	// that a protobuf timestamp cannot hold. A snapshot that a create returned exists, and the next call returns it (the
+	// case after this table shows it).
+	ginkgo.DescribeTable("returns an error, and not a made up time, for a snapshot that has no usable time",
+		func(ctx context.Context, snapshot *armfileshares.FileShareSnapshot, viaCreate bool, expectedMessage string) {
+			expectShareClient()
+			expectShare(shareWithSize(to.Ptr(int32(32))), nil)
+			expectSnapshotClient()
+			if viaCreate {
+				expectSnapshot(nil, missingSnapshot)
+				expectCreate(nil, snapshot, nil)
+			} else {
+				expectSnapshot(snapshot, nil)
+			}
+
+			resp, err := createSnapshot(ctx, request(nil))
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, expectedMessage)))
+		},
+		ginkgo.Entry("a read that returns no snapshot and no error, which does not lead to a create", nil, false, "snapshot "+snapshotID+" has no snapshot time"),
+		ginkgo.Entry("a snapshot that exists and has no properties", &armfileshares.FileShareSnapshot{}, false,
+			"snapshot "+snapshotID+" has no snapshot time"),
+		ginkgo.Entry("a snapshot that exists and has no snapshot time", &armfileshares.FileShareSnapshot{Properties: &armfileshares.FileShareSnapshotProperties{}}, false,
+			"snapshot "+snapshotID+" has no snapshot time"),
+		ginkgo.Entry("a snapshot that exists and has a time that is not valid",
+			&armfileshares.FileShareSnapshot{Properties: &armfileshares.FileShareSnapshotProperties{SnapshotTime: to.Ptr("yesterday")}}, false,
+			"snapshot "+snapshotID+` has a snapshot time that is not valid: parsing time "yesterday" as "2006-01-02T15:04:05.999999999Z07:00": cannot parse "yesterday" as "2006"`),
+		ginkgo.Entry("a snapshot that exists and has the time 0000-01-01",
+			&armfileshares.FileShareSnapshot{Properties: &armfileshares.FileShareSnapshotProperties{SnapshotTime: to.Ptr("0000-01-01T00:00:00.0000000Z")}}, false,
+			"snapshot "+snapshotID+" has a snapshot time that is not valid: 0000-01-01T00:00:00.0000000Z is outside the range from 0001-01-01 to 9999-12-31"),
+		ginkgo.Entry("a create that returns no snapshot", nil, true, "snapshot "+snapshotID+" has no snapshot time"),
+		ginkgo.Entry("a create that returns a snapshot with no properties", &armfileshares.FileShareSnapshot{}, true, "snapshot "+snapshotID+" has no snapshot time"),
+		ginkgo.Entry("a create that returns a snapshot with no snapshot time", &armfileshares.FileShareSnapshot{Properties: &armfileshares.FileShareSnapshotProperties{}}, true,
+			"snapshot "+snapshotID+" has no snapshot time"),
+		ginkgo.Entry("a create that returns a time that is not valid",
+			&armfileshares.FileShareSnapshot{Properties: &armfileshares.FileShareSnapshotProperties{SnapshotTime: to.Ptr("yesterday")}}, true,
+			"snapshot "+snapshotID+` has a snapshot time that is not valid: parsing time "yesterday" as "2006-01-02T15:04:05.999999999Z07:00": cannot parse "yesterday" as "2006"`),
+		ginkgo.Entry("a create that returns the time 0000-01-01",
+			&armfileshares.FileShareSnapshot{Properties: &armfileshares.FileShareSnapshotProperties{SnapshotTime: to.Ptr("0000-01-01T00:00:00.0000000Z")}}, true,
+			"snapshot "+snapshotID+" has a snapshot time that is not valid: 0000-01-01T00:00:00.0000000Z is outside the range from 0001-01-01 to 9999-12-31"),
+	)
+
+	// The snapshot that the first call created exists, so the second call returns it, and sends no second PUT (catches: a
+	// retry that creates again, and a snapshot that is lost after a response that cannot be used).
+	ginkgo.It("returns the snapshot on the next call when the first create returned it with no snapshot time", func(ctx context.Context) {
+		gomock.InOrder(
+			expectShareClient(),
+			expectShare(shareWithSize(to.Ptr(int32(32))), nil),
+			expectSnapshotClient(),
+			expectSnapshot(nil, missingSnapshot),
+			expectCreate(nil, &armfileshares.FileShareSnapshot{}, nil),
+			expectShareClient(),
+			expectShare(shareWithSize(to.Ptr(int32(32))), nil),
+			expectSnapshotClient(),
+			expectSnapshot(existingSnapshot, nil),
+		)
+
+		resp, err := createSnapshot(ctx, request(nil))
+		gomega.Expect(resp).To(gomega.BeNil())
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "snapshot "+snapshotID+" has no snapshot time")))
+
+		resp, err = createSnapshot(ctx, request(nil))
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(resp).To(gomega.Equal(response(shareID, 34359738368)))
+	})
+
+	// The resource group and the file share name keep their case in every call, in the initiator, and in the response, and
+	// only the fixed words of the ID are written in the canonical case (catches: a lowercase resource value, which would
+	// change the initiator that the service holds for the snapshot).
+	ginkgo.It("keeps the case of the resource group and the file share name", func(ctx context.Context) {
+		const mixedShareID = "/subscriptions/other-sub/resourceGroups/Other-RG/providers/Microsoft.FileShares/fileShares/PVC-1234"
+		gomock.InOrder(
+			computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(shareClient, nil),
+			shareClient.EXPECT().Get(requestContext, "Other-RG", "PVC-1234").Return(shareWithSize(to.Ptr(int32(32))), nil).Call,
+			computeClientFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(snapshotClient, nil),
+			snapshotClient.EXPECT().Get(requestContext, "Other-RG", "PVC-1234", snapshotName).Return(nil, missingSnapshot).Call,
+			snapshotClient.EXPECT().CreateOrUpdate(requestContext, "Other-RG", "PVC-1234", snapshotName, armfileshares.FileShareSnapshot{
+				Properties: &armfileshares.FileShareSnapshotProperties{InitiatorID: to.Ptr(mixedShareID)},
+			}).Return(existingSnapshot, nil).Call,
+		)
+
+		resp, err := createSnapshot(ctx, &csi.CreateSnapshotRequest{SourceVolumeId: mixedShareID, Name: snapshotName})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(resp).To(gomega.Equal(&csi.CreateSnapshotResponse{Snapshot: &csi.Snapshot{
+			SizeBytes: 34359738368, SnapshotId: mixedShareID + "/fileShareSnapshots/" + snapshotName, SourceVolumeId: mixedShareID, CreationTime: creationTime, ReadyToUse: true}}))
+	})
+
+	// The service accepts a snapshot name that makes a valid ID, and any metadata key: a live PUT accepted the name Bad_Name
+	// and the keys my-key and 1key. The name of 128 bytes is the longest that csi-sanity sends (catches: a check of the name that
+	// the service does not make, such as the pattern snapshot-<uuid> or a length limit, and a check of the metadata keys).
+	ginkgo.DescribeTable("creates the snapshot with a name and metadata keys that the service accepts",
+		func(ctx context.Context, name, metadataParameter string, expectedMetadata map[string]*string) {
+			gomock.InOrder(
+				expectShareClient(),
+				expectShare(shareWithSize(to.Ptr(int32(32))), nil),
+				expectSnapshotClient(),
+				snapshotClient.EXPECT().Get(requestContext, "other-rg", "pvc-1234", name).Return(nil, missingSnapshot).Call,
+				snapshotClient.EXPECT().CreateOrUpdate(requestContext, "other-rg", "pvc-1234", name, armfileshares.FileShareSnapshot{
+					Properties: &armfileshares.FileShareSnapshotProperties{InitiatorID: to.Ptr(shareID), Metadata: expectedMetadata},
+				}).Return(existingSnapshot, nil).Call,
+			)
+
+			resp, err := createSnapshot(ctx, &csi.CreateSnapshotRequest{SourceVolumeId: shareID, Name: name, Parameters: map[string]string{"metadata": metadataParameter}})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(&csi.CreateSnapshotResponse{Snapshot: &csi.Snapshot{
+				SizeBytes: 34359738368, SnapshotId: shareID + "/fileShareSnapshots/" + name, SourceVolumeId: shareID, CreationTime: creationTime, ReadyToUse: true}}))
+		},
+		ginkgo.Entry("an uppercase letter and an underscore, and keys with a dash and a digit first", "Bad_Name", "my-key=v, 1key=w",
+			map[string]*string{"my-key": to.Ptr("v"), "1key": to.Ptr("w")}),
+		ginkgo.Entry("128 bytes", strings.Repeat("a", 128), "", nil),
+	)
+
+	// The first row is the error object of a live GET of a snapshot that was deleted. The others show that the rule is a 404
+	// that no rule of the mapper takes, and not the one code that was seen (catches: a read that sends no create for a 404 with
+	// another code, and a read that needs the envelope of an operation).
+	ginkgo.DescribeTable("creates the snapshot when the read returns a 404 that is a missing snapshot",
+		func(ctx context.Context, missErr error) {
+			gomock.InOrder(
+				expectShareClient(),
+				expectShare(shareWithSize(to.Ptr(int32(32))), nil),
+				expectSnapshotClient(),
+				expectSnapshot(nil, missErr),
+				expectCreate(nil, existingSnapshot, nil),
+			)
+
+			resp, err := createSnapshot(ctx, request(nil))
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(response(shareID, 34359738368)))
+		},
+		ginkgo.Entry("the error object of the live test", newTestRawARMError(http.StatusNotFound, liveMissingBody)),
+		ginkgo.Entry("a 404 with the usual code", newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found.")),
+		ginkgo.Entry("a 404 with no code", newTestARMError(http.StatusNotFound, "", "Not found.")),
+	)
+
+	// A file share that cannot be read is the source volume that cannot be used, and nothing else is called. A source
+	// volume that does not exist is NotFound, by the design of this provider.
+	ginkgo.DescribeTable("returns the error of the file share read, and calls nothing else",
+		func(ctx context.Context, err error, expected error) {
+			expectShareClient()
+			expectShare(nil, err)
+
+			resp, createErr := createSnapshot(ctx, request(nil))
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(createErr).To(gomega.Equal(expected))
+		},
+		ginkgo.Entry("404", newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found."),
+			status.Error(codes.NotFound, "The Resource was not found. File share "+shareID+".")),
+		ginkgo.Entry("403", newTestARMError(http.StatusForbidden, "AuthorizationFailed", "The client does not have authorization."),
+			status.Error(codes.PermissionDenied, "The client does not have authorization. File share "+shareID+". Assign a role that includes Microsoft.FileShares/fileShares/* on that scope.")),
+		ginkgo.Entry("500", newTestARMError(http.StatusInternalServerError, "InternalServerError", "Something failed."),
+			status.Error(codes.Internal, "Something failed. File share "+shareID+".")),
+	)
+
+	// A read that returns no file share and no error must not panic (catches: a dereference of the result).
+	ginkgo.DescribeTable("returns Internal for a file share that has no properties, and calls nothing else",
+		func(ctx context.Context, share *armfileshares.FileShare) {
+			expectShareClient()
+			expectShare(share, nil)
+
+			resp, err := createSnapshot(ctx, request(nil))
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "file share "+shareID+" has no properties")))
+		},
+		ginkgo.Entry("a file share with no properties", &armfileshares.FileShare{}),
+		ginkgo.Entry("no file share", nil),
+	)
+
+	// Only a missing snapshot leads to a create. A read that fails for another reason must not, because the snapshot can
+	// exist (catches: a create after any error of the read). A 404 that is a denial, a policy, or a lock is not a missing snapshot.
+	ginkgo.DescribeTable("returns the error of the snapshot read, and creates nothing",
+		func(ctx context.Context, err error, expected error) {
+			expectShareClient()
+			expectShare(shareWithSize(to.Ptr(int32(32))), nil)
+			expectSnapshotClient()
+			expectSnapshot(nil, err)
+
+			resp, createErr := createSnapshot(ctx, request(nil))
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(createErr).To(gomega.Equal(expected))
+		},
+		ginkgo.Entry("403", newTestARMError(http.StatusForbidden, "AuthorizationFailed", "The client does not have authorization."),
+			status.Error(codes.PermissionDenied, authorizationText)),
+		ginkgo.Entry("404 for a missing permission", newTestARMError(http.StatusNotFound, "AuthorizationFailed", "The client does not have authorization."),
+			status.Error(codes.PermissionDenied, authorizationText)),
+		ginkgo.Entry("404 for a resource lock", newTestARMError(http.StatusNotFound, "ScopeLocked", "The scope is locked."),
+			status.Error(codes.FailedPrecondition, "The scope is locked. File share "+snapshotID+". "+lockHint)),
+		ginkgo.Entry("404 for an Azure Policy denial", newTestARMError(http.StatusNotFound, "RequestDisallowedByPolicy", "Resource was disallowed by policy."),
+			status.Error(codes.FailedPrecondition, "Resource was disallowed by policy. File share "+snapshotID+". "+policyHint)),
+		ginkgo.Entry("500", newTestARMError(http.StatusInternalServerError, "InternalServerError", "Something failed."),
+			status.Error(codes.Internal, "Something failed. File share "+snapshotID+".")),
+		// The error object that a GET returns, with no envelope of an operation (catches: a mapping that needs the envelope).
+		ginkgo.Entry("403, as the error object of a GET", newTestRawARMError(http.StatusForbidden,
+			`{"error":{"code":"AuthorizationFailed","message":"The client does not have authorization."}}`),
+			status.Error(codes.PermissionDenied, authorizationText)),
+	)
+
+	// The message of the snapshot limit is the one that the service writes, and its code is the one of the service.
+	ginkgo.DescribeTable("returns the error of the create",
+		func(ctx context.Context, err error, expected error) {
+			expectShareClient()
+			expectShare(shareWithSize(to.Ptr(int32(32))), nil)
+			expectSnapshotClient()
+			expectSnapshot(nil, missingSnapshot)
+			expectCreate(nil, nil, err)
+
+			resp, createErr := createSnapshot(ctx, request(nil))
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(createErr).To(gomega.Equal(expected))
+		},
+		ginkgo.Entry("the limit of snapshots of the file share", newTestARMError(http.StatusConflict, "-2131750908",
+			"Maximum number of FileShareSnapshot resources for a File Share has been exceeded. Current count: 200, Limit: 200"),
+			status.Error(codes.ResourceExhausted, "Maximum number of FileShareSnapshot resources for a File Share has been exceeded. Current count: 200, Limit: 200. File share "+
+				snapshotID+". Delete snapshots of this file share that are not used.")),
+		ginkgo.Entry("403", newTestARMError(http.StatusForbidden, "AuthorizationFailed", "The client does not have authorization."),
+			status.Error(codes.PermissionDenied, authorizationText)),
+		// The file share was deleted after the read.
+		ginkgo.Entry("404", newTestARMError(http.StatusNotFound, "ParentResourceNotFound", "The parent resource could not be found."),
+			status.Error(codes.NotFound, "The parent resource could not be found. File share "+snapshotID+".")),
+		ginkgo.Entry("the throttling error of azclient", retryrepectthrottled.ErrTooManyRequest,
+			status.Error(codes.Unavailable, "throttled due to too many requests. File share "+snapshotID+".")),
+		// The failure of a live PUT for a snapshot that has another initiator: the operation ends Failed, and the error has the
+		// status of the poll. The driver never sends another initiator for a snapshot, and the mapping must still be right.
+		ginkgo.Entry("a property that the service refuses, as for an initiator that changed", newTestARMError(http.StatusOK, "-2134347775",
+			"FileShareSnapshot resource property InitiatorId is immutable."),
+			status.Error(codes.InvalidArgument, "FileShareSnapshot resource property InitiatorId is immutable. File share "+snapshotID+".")),
+	)
+
+	// The context of the request reaches the create: the mock returns the error of the context that it gets, so a create that
+	// does not get a context that ends with the request (catches: a create that keeps going after the sidecar gave up, as
+	// context.WithoutCancel would do) cannot end with the deadline error.
+	ginkgo.It("passes the context of the request to the create, so that a deadline ends the wait", func(ctx context.Context) {
+		expired, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+		defer cancel()
+		expectShareClient()
+		expectShare(shareWithSize(to.Ptr(int32(32))), nil)
+		expectSnapshotClient()
+		expectSnapshot(nil, missingSnapshot)
+		snapshotClient.EXPECT().CreateOrUpdate(requestContext, "other-rg", "pvc-1234", snapshotName, gomock.Any()).DoAndReturn(
+			func(callCtx context.Context, _, _, _ string, _ armfileshares.FileShareSnapshot) (*armfileshares.FileShareSnapshot, error) {
+				return nil, callCtx.Err()
+			})
+
+		resp, err := createSnapshot(expired, request(nil))
+		gomega.Expect(resp).To(gomega.BeNil())
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.DeadlineExceeded, "context deadline exceeded. File share "+snapshotID+".")))
+	})
+
+	// The checks of the request come before any call. A bad request returns InvalidArgument with the whole message, and
+	// the mocks have no expectation, so a call fails the test.
+	ginkgo.DescribeTable("returns InvalidArgument for a request that is not valid, and calls nothing",
+		func(ctx context.Context, req *csi.CreateSnapshotRequest, expectedMessage string) {
+			resp, err := createSnapshot(ctx, req)
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument, expectedMessage)))
+		},
+		ginkgo.Entry("no name", &csi.CreateSnapshotRequest{SourceVolumeId: shareID}, "Snapshot name must be provided"),
+		ginkgo.Entry("a volume handle with a suffix", &csi.CreateSnapshotRequest{SourceVolumeId: shareID + "#suffix", Name: snapshotName},
+			"volume handle "+shareID+"#suffix has a format that this driver version does not support: update the driver"),
+		ginkgo.Entry("a snapshot ID as the source volume", &csi.CreateSnapshotRequest{SourceVolumeId: snapshotID, Name: snapshotName},
+			fmt.Sprintf("volume handle %q%s", snapshotID, notShareIDFormat)),
+		ginkgo.Entry("a file share named ..", &csi.CreateSnapshotRequest{
+			SourceVolumeId: "/subscriptions/other-sub/resourceGroups/other-rg/providers/Microsoft.FileShares/fileShares/..", Name: snapshotName},
+			fmt.Sprintf("volume handle %q%s", "/subscriptions/other-sub/resourceGroups/other-rg/providers/Microsoft.FileShares/fileShares/..", notShareIDFormat)),
+		// The service does not check the name, and a name of ".." would send the PUT to the file share itself.
+		ginkgo.Entry("a name of ..", &csi.CreateSnapshotRequest{SourceVolumeId: shareID, Name: ".."}, fmt.Sprintf("snapshot name %q%s", "..", invalidNameFormat)),
+		ginkgo.Entry("a name of .", &csi.CreateSnapshotRequest{SourceVolumeId: shareID, Name: "."}, fmt.Sprintf("snapshot name %q%s", ".", invalidNameFormat)),
+		ginkgo.Entry("a name with a slash", &csi.CreateSnapshotRequest{SourceVolumeId: shareID, Name: "a/b"}, fmt.Sprintf("snapshot name %q%s", "a/b", invalidNameFormat)),
+		ginkgo.Entry("a name with a hash", &csi.CreateSnapshotRequest{SourceVolumeId: shareID, Name: "a#b"}, fmt.Sprintf("snapshot name %q%s", "a#b", invalidNameFormat)),
+		ginkgo.Entry("a name with a space at the start", &csi.CreateSnapshotRequest{SourceVolumeId: shareID, Name: " snapshot"}, fmt.Sprintf("snapshot name %q%s", " snapshot", invalidNameFormat)),
+		ginkgo.Entry("a name with a space at the end", &csi.CreateSnapshotRequest{SourceVolumeId: shareID, Name: "snapshot "}, fmt.Sprintf("snapshot name %q%s", "snapshot ", invalidNameFormat)),
+		ginkgo.Entry("useDataPlaneAPI", request(map[string]string{"useDataPlaneAPI": "true"}),
+			`parameter "useDataPlaneAPI" is not supported for a Microsoft.FileShares volume: Microsoft.FileShares manages snapshots through Azure Resource Manager only, remove the parameter`),
+		ginkgo.Entry("useDataPlaneAPI with another value and another case", request(map[string]string{"USEDATAPLANEAPI": "false"}),
+			`parameter "USEDATAPLANEAPI" is not supported for a Microsoft.FileShares volume: Microsoft.FileShares manages snapshots through Azure Resource Manager only, remove the parameter`),
+		ginkgo.Entry("useDataPlaneAPI with an empty value", request(map[string]string{"useDataPlaneAPI": ""}),
+			`parameter "useDataPlaneAPI" is not supported for a Microsoft.FileShares volume: Microsoft.FileShares manages snapshots through Azure Resource Manager only, remove the parameter`),
+		ginkgo.Entry("a parameter that no rule names", request(map[string]string{"foo": "bar"}), `invalid parameter "foo" in storage class`),
+		ginkgo.Entry("metadata that is not valid", request(map[string]string{"metadata": "novalue"}),
+			"invalid metadata in snapshot storage class: Tags 'novalue' are invalid, the format should like: 'key1=value1,key2=value2'"),
+		// A map has no order, so the message names no key: which spelling a loop visits first must not decide the result.
+		ginkgo.Entry("metadata in two spellings", request(map[string]string{"metadata": "team=a", "Metadata": "team=b"}),
+			"the parameter metadata is set more than once, in different spellings: keep one"),
+		// The checks run in this order: the name is set, the handle parses, the parameters are known, and then the name is valid.
+		ginkgo.Entry("no name, and a handle with a suffix", &csi.CreateSnapshotRequest{SourceVolumeId: shareID + "#suffix"}, "Snapshot name must be provided"),
+		ginkgo.Entry("a handle with a suffix, and a parameter that no rule names", &csi.CreateSnapshotRequest{SourceVolumeId: shareID + "#suffix", Name: snapshotName, Parameters: map[string]string{"foo": "bar"}},
+			"volume handle "+shareID+"#suffix has a format that this driver version does not support: update the driver"),
+		ginkgo.Entry("a name of .., and a handle with a suffix", &csi.CreateSnapshotRequest{SourceVolumeId: shareID + "#suffix", Name: ".."},
+			"volume handle "+shareID+"#suffix has a format that this driver version does not support: update the driver"),
+		ginkgo.Entry("a name of .., and a parameter that no rule names", &csi.CreateSnapshotRequest{SourceVolumeId: shareID, Name: "..", Parameters: map[string]string{"foo": "bar"}},
+			`invalid parameter "foo" in storage class`),
+	)
+
+	ginkgo.It("stops before the file share read when there is no client for the subscription", func(ctx context.Context) {
+		computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(nil, errors.New("no client"))
+
+		resp, err := createSnapshot(ctx, request(nil))
+		gomega.Expect(resp).To(gomega.BeNil())
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share client for subscription other-sub: no client")))
+	})
+
+	ginkgo.It("stops before the snapshot read when there is no snapshot client for the subscription", func(ctx context.Context) {
+		expectShareClient()
+		expectShare(shareWithSize(to.Ptr(int32(32))), nil)
+		computeClientFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(nil, errors.New("no client"))
+
+		resp, err := createSnapshot(ctx, request(nil))
+		gomega.Expect(resp).To(gomega.BeNil())
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share snapshot client for subscription other-sub: no client")))
 	})
 })
 
