@@ -38,6 +38,8 @@ Microsoft.Network/networkManagers/ipamPools/associateResourcesToPool/action
 ### Dynamic Provision
   > get a [example](../deploy/example/storageclass-azurefile-csi.yaml)
 
+  > to create a file share without a storage account, see [Microsoft.FileShares](#microsoftfileshares)
+
 Name | Meaning | Example | Mandatory | Default value 
 --- | --- | --- | --- | ---
 skuName | Azure file storage account type (alias: `storageAccountType`) | `Standard_LRS`, `Standard_ZRS`, `Standard_GRS`, `Standard_RAGRS`, `Standard_RAGZRS`, `Premium_LRS`, `Premium_ZRS`, `StandardV2_LRS`, `StandardV2_ZRS`, `StandardV2_GRS`, `StandardV2_GZRS`, `PremiumV2_LRS`, `PremiumV2_ZRS` | No | `Standard_LRS` <br><br> Note:  <br> 1. minimum file share size of Premium account type is `100GB`<br> 2.[`ZRS` account type](https://docs.microsoft.com/en-us/azure/storage/common/storage-redundancy#zone-redundant-storage) is supported in limited regions <br> 3. NFS file share only supports Premium account type
@@ -104,6 +106,8 @@ pvc-92a4d7f2-f23b-4904-bad4-2cbfcff6e388
 
 ### Static Provision(bring your own file share)
   > get a [smb pv example](../deploy/example/pv-azurefile-csi.yaml)
+
+  > for a file share without a storage account, see [static provision](#static-provision-microsoftfileshares)
 
   > get a [nfs pv example](../deploy/example/pv-azurefile-nfs.yaml)
 
@@ -177,6 +181,114 @@ provisionedBandwidth | provisioned throughput (MiB/s) for [file share v2](https:
 
 #### [Storage considerations for Azure Kubernetes Service (AKS)](https://learn.microsoft.com/en-us/azure/cloud-adoption-framework/scenarios/app-platform/aks/storage)
 #### [Compare access to Azure Files, Blob Storage, and Azure NetApp Files with NFS](https://learn.microsoft.com/en-us/azure/storage/common/nfs-comparison#comparison)
+
+## Microsoft.FileShares
+> parameter names are case-insensitive, and so are the values of `resourceProvider`, `mediaTier`, `redundancy`, `protocol`, `fsType`, `rootSquashType`, `publicNetworkAccess`, and `networkEndpointType`
+
+With the [Microsoft.FileShares](https://learn.microsoft.com/azure/storage/files/create-file-share) resource provider, the driver can create a file share that is not in a storage account. In this section, a file share is one of these, and a classic file share is one in a storage account. A file share supports NFS only. Set `resourceProvider: Microsoft.FileShares` in the StorageClass to create one. A StorageClass without `resourceProvider`, or with `resourceProvider: Microsoft.Storage`, creates a classic file share, as before.
+
+  > get a [StorageClass example](../deploy/example/storageclass-azurefile-fileshares-nfs.yaml) and a [static PV example](../deploy/example/pv-azurefile-fileshares-nfs.yaml)
+
+The sections below cover the [StorageClass parameters](#storageclass-parameters-microsoftfileshares), [static provision](#static-provision-microsoftfileshares), [snapshots](#volumesnapshotclass-microsoftfileshares), [`VolumeAttributesClass`](#volumeattributesclass-microsoftfileshares), [delete and reclaim policy](#delete-and-reclaim-policy-microsoftfileshares), [permissions](#permissions), and [networking](#networking).
+
+### Requirements
+ - The driver option `--enable-microsoft-fileshares` is on (Helm value `feature.enableMicrosoftFileShares`). With the option off, a request that creates a file share, or that uses the volume or snapshot of one, returns `InvalidArgument`, and the message names the option.
+ - The `Microsoft.FileShares` and `Microsoft.Storage` resource providers are registered in the subscription of the file share, for example `az provider register --namespace Microsoft.FileShares`. The driver does not register them. It returns an error that names the provider.
+ - Microsoft.FileShares is available in the region of the file share. A region where it is not offered returns an error. Set `location` to another region, or use a classic StorageClass, which has no `resourceProvider`, `mediaTier`, or `redundancy`. The driver does not fall back to classic by itself.
+ - The pods run on Linux nodes. A Windows node cannot mount an NFS volume, and the driver returns an error for a file share volume on a Windows node.
+ - `azurefile-proxy` runs on the nodes, because `encryptInTransit` is `true` by default for a file share. The Helm chart enables it by default (`node.azurefileProxy.enabled`). If you turn it off, set `encryptInTransit: "false"` in the StorageClass.
+ - The identity of the driver has the roles in [permissions](#permissions).
+
+### StorageClass parameters (Microsoft.FileShares)
+The driver creates one file share for each PVC, named `pvcn-<uuid>` in the resource group of the cloud config (on AKS, the node resource group), unless a parameter sets another name or resource group. The size of the file share is the size of the PVC, rounded up to GiB. A smaller PVC gets a file share of 32 GiB, the minimum of the service. The values of the parameters are strings, so quote numbers and booleans in YAML.
+
+Name | Meaning | Example | Mandatory | Default value
+--- | --- | --- | --- | ---
+resourceProvider | the kind of file share to create | `Microsoft.FileShares`, `Microsoft.Storage` | Yes, for Microsoft.FileShares | `Microsoft.Storage`
+mediaTier | media tier of the file share | `SSD` | No | `SSD`
+redundancy | redundancy of the file share | `Local`, `Zone` | No | `Local`
+protocol | file share protocol (`fsType: nfs` means the same, and the disk values of `fsType` return an error) | `nfs` | No | `nfs`
+provisionedIOPS | provisioned IOPS, see [provisioned v2](https://learn.microsoft.com/en-us/azure/storage/files/understanding-billing#provisioned-v2-provisioning-detail). The driver sends the value as it is, and a value that the service rejects returns `InvalidArgument`. | integer string, e.g. `"6000"` | No | from the provisioned v2 formula for the size, e.g. 3032 for 32 GiB. `"0"` is a value and not the default.
+provisionedBandwidth | provisioned throughput (MiB/s), checked by the service like `provisionedIOPS` | integer string, e.g. `"300"` | No | from the provisioned v2 formula for the size, e.g. 104 for 32 GiB
+rootSquashType | root squash of the NFS file share | `NoRootSquash`, `RootSquash`, `AllSquash` | No | not sent, so the service default applies, which is `NoRootSquash`
+encryptInTransit | encrypt the NFS traffic with TLS. For a new file share the driver requires TLS on the file share, and the node mounts with TLS. The default differs from classic, where it is `false`. | `true`,`false` | No | `true`
+publicNetworkAccess | whether the file share accepts traffic from the public network. `Disabled` needs `networkEndpointType: privateEndpoint`. | `Enabled`, `Disabled` | No | not sent, so the service default applies, which is `Enabled`
+networkEndpointType | how the cluster reaches the file share, see [networking](#networking) | `serviceEndpoint`, `privateEndpoint` | No | `serviceEndpoint`
+vnetResourceGroup, vnetName, subnetName, vnetLinkName | network settings, as for classic, see [networking](#networking) for the defaults | | No | from the cloud config
+privateDNSZoneResourceGroup | resource group of the private DNS zone. It needs `networkEndpointType: privateEndpoint`, and with a service endpoint it returns an error. | | No | the VNet resource group
+location | an Azure region where Microsoft.FileShares is available to your subscription. A region that is neither the region of the VNet nor its paired region needs a network setting, see [networking](#networking) | e.g. `eastus2` | No | `location` of the cloud config (on AKS, the location of the cluster)
+subscriptionID | subscription of the file share | Azure subscription ID | No | `subscriptionID` of the cloud config. If it is another one, `resourceGroup` must be set.
+resourceGroup | resource group of the file share | existing resource group name | No | `resourceGroup` of the cloud config (on AKS, the node resource group)
+shareName | name of the file share resource. The driver changes it to lowercase, cuts it to 63 characters, and replaces `--` with `-`. The result must have 3 to 63 lowercase letters, numbers, and hyphens, and start and end with a letter or number. It supports the placeholders in [`shareName` parameter supports following pv/pvc metadata conversion](#sharename-parameter-supports-following-pvpvc-metadata-conversion). A fixed name with no placeholder serves one PVC only. | | No | the driver generates a name
+shareNamePrefix | prefix of the generated name, which is then `<prefix>-pvc-<uuid>`. The driver checks it even when `shareName` is set. | lowercase letters, numbers, and hyphens, at most 20 characters | No |
+folderName | folder in the file share to mount. The folder must exist: the driver does not create it, and `createFolderIfNotExist` is not supported. A new file share is empty, so the mount of a folder fails. Use `folderName` with [static provision](#static-provision-microsoftfileshares), or use `subPath` in the pod. | existing folder name, supports `${pvc.metadata.name}`, `${pvc.metadata.namespace}`, `${pv.metadata.name}` placeholders | No | the root of the file share
+tags | [tags](https://docs.microsoft.com/en-us/azure/azure-resource-manager/management/tag-resources) on the file share. The driver adds the tags `k8s-azure-created-by` and `k8s-azure-csi-volume-name`, and does not accept these two names in `tags`. | tag format: 'foo=aaa,bar=bbb' | No | ""
+tagValueDelimiter | delimiter between the `key=value` pairs in `tags` | e.g. `;` | No | `,`
+mountPermissions | mounted folder permissions, in octal. If set as `"0"`, the driver does not run `chmod` after the mount. | `"0777"` | No | `0777`
+fsGroupChangePolicy | how the driver changes the ownership of the volume | `OnRootMismatch`, `Always`, `None` | No | `OnRootMismatch`
+
+A parameter that is not in this table returns an error. So do these parameters of classic, and the message says why and what to use instead:
+ - `skuName` and `storageAccountType`: use `mediaTier` and `redundancy`.
+ - Storage account settings and selection: `storageAccount`, `createAccount`, `matchTags`, `selectRandomMatchingAccount`, `accountQuota`, `enableLargeFileShares`, `accountAccessTier`, `allowBlobPublicAccess`, `allowCrossTenantReplication`, `server`, and `storageEndpointSuffix`.
+ - Account keys, because a file share has no account key: `allowSharedKeyAccess`, `storeAccountKey`, `getLatestAccountKey`, `secretName`, `secretNamespace`, and `useSecretCache`. The driver does not use CSI secrets, so remove `csi.storage.k8s.io/provisioner-secret-name` and `csi.storage.k8s.io/provisioner-secret-namespace` from the StorageClass: the provisioner still reads that Secret, and it fails the create if the Secret is missing.
+ - `shareAccessTier` and `accessTier`: a file share uses the provisioned v2 billing model. Use `provisionedIOPS` and `provisionedBandwidth`.
+ - `requireInfraEncryption`, `disableDeleteRetentionPolicy`, `useDataPlaneAPI`, and `createFolderIfNotExist`: not supported.
+ - SMB only: `diskName`, `enableMultichannel`, `clientID`, `tenantID`, `mountWithManagedIdentity`, `mountWithWorkloadIdentityToken`, `mountWithOAuthToken`, `confidentialContainerLabel`, and `runtimeClassHandler`.
+
+### Static provision (Microsoft.FileShares)
+  > get a [static PV example](../deploy/example/pv-azurefile-fileshares-nfs.yaml)
+
+Name | Meaning | Available Value | Mandatory | Default value
+--- | --- | --- | --- | ---
+volumeHandle | the Azure resource ID of the file share itself. Not a snapshot ID, a mount name, or an ID with a `#` suffix, which returns an error. | `/subscriptions/{subscription-id}/resourceGroups/{resource-group-name}/providers/Microsoft.FileShares/fileShares/{file-share-name}` | Yes |
+volumeAttributes.protocol | file share protocol (`volumeAttributes.fsType` takes the same value) | `nfs` | No | `nfs`
+volumeAttributes.subscriptionID, volumeAttributes.resourceGroup | not needed, because the volume handle has them. A value that differs from the handle returns an error. | | No |
+volumeAttributes.server | the `hostName` of the file share. Set it together with `shareName`, or leave both empty. | e.g. `fs-0123456789abcdef.z8.file.storage.azure.net` | No | the node reads it from the file share
+volumeAttributes.shareName | the `mountName` of the file share. Set it together with `server`, or leave both empty. Use the values of the file share in the volume handle. | | No | the node reads it from the file share
+volumeAttributes.folderName | folder in the file share to mount. The folder must exist: the driver does not create it, and `createFolderIfNotExist` is not supported. | existing folder name | No | the root of the file share
+volumeAttributes.mountPermissions, volumeAttributes.fsGroupChangePolicy | as for dynamic provision | | No |
+volumeAttributes.encryptInTransit | mount with TLS. It changes only the mount, not the settings of the file share, so use `false` only if the file share allows traffic without TLS. A volume that sets `server`, `shareName`, and `storageAccount` mounts the classic way, where TLS is off by default. Either this attribute set to `true`, or `encryptInTransit` in `mountOptions` of the PV, turns it on, so set one of them when such a volume needs TLS. | `true`,`false` | No | `true`, and `false` for a volume that sets `server`, `shareName`, and `storageAccount`
+
+ - Each file share backs one PV, including a share that you use with `folderName`. The driver cannot see other PVs, so it cannot reject a duplicate. Two PVs with the same file share are not supported, because Kubernetes mounts a volume once on each node, keyed by the volume handle, so they would share one mount and one `folderName` on that node.
+ - With `server` and `shareName` empty, the node reads the host name and the mount name of the file share with its own identity (on AKS, the kubelet identity). That identity needs read access to the file share, for example the Reader role on the file share or on its resource group. An existing role assignment can already give it. If the read is denied, the mount fails with `PermissionDenied`, and the message suggests the Reader role. Set both `server` and `shareName` to skip the read. Without them, the node makes one read for each volume that it stages, and it does not cache the result.
+ - The driver does not create network access for a static volume. The nodes must reach the `hostName` of the file share, through an allowed subnet or a private endpoint that you set up, see [networking](#networking).
+ - `DeleteVolume` deletes only a file share that has the ownership tag `k8s-azure-csi-volume-name`, which the driver sets on the file shares that it creates. For a file share that you created, use `persistentVolumeReclaimPolicy: Retain`. With `Delete`, `DeleteVolume` returns `FailedPrecondition`, and the PV stays `Released` with a failed delete until you change the policy to `Retain`. Do not copy the tag to a file share that you want to keep, and do not remove it from a file share that the driver created, because the driver then does not delete it.
+ - The controller expands, modifies (`VolumeAttributesClass`), and snapshots a static file share like a dynamic one, because the volume handle names the file share. For expansion, give the PV and the PVC a StorageClass with `allowVolumeExpansion: true`. `Retain` does not stop these operations.
+
+### `VolumeSnapshotClass` (Microsoft.FileShares)
+Name | Meaning | Available Value | Mandatory | Default value
+--- | --- | --- | --- | ---
+metadata | metadata to store on the snapshot, in the same format as `tags`. Unlike classic, the name `initiator` is not reserved. | key-value pairs, e.g. `'comment=snapshot before database migration'` | No |
+
+ - `useDataPlaneAPI` is not supported and returns an error.
+ - Kubernetes snapshots need the snapshot CRDs and the snapshot controller. The Helm chart deploys them with `snapshot.enabled=true`.
+ - The snapshot ID is the Azure resource ID of the snapshot. The size that the driver reports for a snapshot is the size of the file share when the driver reads it, because a snapshot has no size of its own.
+ - Restoring a volume from a snapshot and cloning a volume are not supported. A PVC with a `dataSource` returns an error. To copy the data of a live volume, mount the source and a new empty volume in one pod and copy the files. This is a copy of the current data, not a restore of a snapshot.
+ - The service limits the number of snapshots of a file share. A request over the limit returns `ResourceExhausted`.
+
+### `VolumeAttributesClass` (Microsoft.FileShares)
+The parameters are `provisionedIOPS` and `provisionedBandwidth`, as in the [`VolumeAttributesClass`](#volumeattributesclass) of classic. They apply to every file share, and a file share needs no SKU for them.
+
+ - `resourceProvider` is set in the StorageClass only. A `resourceProvider` in a `VolumeAttributesClass`, with any value and in any case, returns `InvalidArgument` when a PVC that names the class is provisioned, because a volume keeps its resource provider for its whole life and a `VolumeAttributesClass` only changes values of a volume.
+ - Microsoft.FileShares allows a decrease of IOPS or throughput 24 hours after the last change of that value. A decrease that is too soon returns `FailedPrecondition` with the next allowed time, or with the hint "Try again after the next allowed time." when the driver cannot read the time. The update fails as a whole, so an increase of the other value in the same request is not applied either.
+ - PVC expansion changes only the size. The driver sends no IOPS and no throughput with it.
+
+### Delete and reclaim policy (Microsoft.FileShares)
+ - `reclaimPolicy: Delete` deletes the file share, and the private endpoint that the driver created for it. The driver deletes only a file share that has its ownership tag, see [static provision](#static-provision-microsoftfileshares). It never deletes a private DNS zone or a VNet link, because other volumes can use them. A private endpoint that you created for the file share blocks the delete with `FailedPrecondition`: delete that private endpoint, and Kubernetes retries.
+ - A file share that has snapshots is not deleted. `DeleteVolume` lists the snapshots first, and if there is one, including a snapshot that has no `VolumeSnapshot`, it returns `FailedPrecondition` and changes nothing, so the PV stays `Released` with a failed delete, and Kubernetes retries it. The delete finishes after the snapshots are gone from Azure. Deleting a `VolumeSnapshot` deletes its snapshot when its deletion policy is `Delete`. A snapshot with the deletion policy `Retain` stays in Azure and keeps blocking the delete until you delete it there. A snapshot that something else creates while the delete runs can be lost, because the check happens before the delete. Classic differs: through the management API it deletes the snapshots with the file share, and through the data plane API (`useDataPlaneAPI`) it fails the delete.
+ - `Retain` keeps the file share and its private endpoint, as for classic.
+ - A create that fails is cleaned up on a best-effort basis, and a file share can stay in Azure. If `CreateVolume` fails after the driver made a file share with a name that it generated, for example when the private endpoint cannot be created, the driver tries to delete that file share and its private endpoint before it returns the error. If the request to create the file share itself fails, the driver deletes the file share only when it is `Failed` or `Canceled` and has the ownership tag of the volume, for example for a region that the service endpoint of the subnet does not reach. A file share that is still being created, for example after a timeout, is left for the retry, and a delete that fails is only logged. A file share that stays, with a PVC that is deleted before a retry works, is not deleted by Kubernetes, because the PVC has no PV. A file share whose name the StorageClass sets with `shareName` is never deleted this way, because it can belong to you. If the request is canceled or its deadline passes, the driver does not clean up. Kubernetes sends the request again, a PVC has one file share, whose name comes from the PVC, and the retry finds it, so the file share stays until the retry works. Kubernetes retries the create after the error.
+
+### Permissions
+ - The driver controller needs management access to the file shares and their snapshots in the resource group of the file share. On AKS, the node resource group already allows it through the Contributor role of the control plane identity. For another resource group, assign a role that includes `Microsoft.FileShares/fileShares/*` on that scope. The Storage Account Contributor role does not include it.
+ - For `serviceEndpoint`, the controller reads the subnets of the VNet and writes the service endpoint to them, as for classic.
+ - For `networkEndpointType: privateEndpoint`, the controller needs the network permissions to create a private endpoint, a private DNS zone, and a VNet link, and `Microsoft.Network/privateEndpoints/read` and `Microsoft.Network/privateEndpoints/delete` in the VNet resource group. It needs `Microsoft.Network/virtualNetworks/read` only when the StorageClass sets `vnetName` or `vnetResourceGroup`, or when the cloud config has no `location`, because then the driver reads the region of the VNet for the private endpoint. The VNet of the cloud config is the VNet of the nodes, so its region is the `location` of the cloud config, and the driver does not read it.
+ - `DeleteVolume` of a file share that no longer exists also looks for the private endpoint of the file share in the default VNet resource group, and deletes the one that the driver created, so a private endpoint stays out of the way when someone deleted the file share outside Kubernetes. If the controller has no `Microsoft.Network/privateEndpoints/read` there, the driver logs a warning and finishes, because nothing says that a private endpoint exists, and the PV is not stuck. A file share that still exists and has a private endpoint connection needs the permission: `DeleteVolume` returns `PermissionDenied` until the controller has it, because the private endpoint would stay and be billed.
+ - The node identity needs read access to the file share for a static volume with no `server` and `shareName`, see [static provision](#static-provision-microsoftfileshares).
+
+### Networking
+ - `serviceEndpoint` (default): the VNet is `vnetName` and `vnetResourceGroup`, from the cloud config unless the StorageClass sets them. The driver enables the `Microsoft.Storage` service endpoint on the subnets and adds them to the allowed subnets of the file share. This is the service endpoint that classic file shares use too, and it works for both resource providers, so one subnet can reach both kinds of file share. A subnet that has `Microsoft.Storage.Global` also works, and the driver does not add `Microsoft.Storage` to it. The `Microsoft.Storage` endpoint reaches file shares in the region of the VNet and in its paired region only. For a file share in another region, set `Microsoft.Storage.Global` on the subnet yourself. It reaches every region, and it replaces `Microsoft.Storage`, because a subnet cannot have both, and it applies to every storage account that the subnet uses. The driver never adds or changes it. Without it, the create of the file share fails with the Azure message `Virtual network ... can be only be used with resources in following locations`. With `subnetName` unset, these are all the subnets of the VNet. Set `subnetName` to one subnet, or a comma-separated list, to limit them. [Service endpoint policies](https://learn.microsoft.com/azure/virtual-network/virtual-network-service-endpoint-policies-overview) do not support Microsoft.FileShares, so a policy on the subnet of a node blocks the mount. Use a private endpoint for that subnet.
+ - `privateEndpoint`: the driver creates a private endpoint for each file share, in the VNet resource group and in the region of the VNet, also when the file share is in another region, because Azure requires a private endpoint to be in the region of its VNet. It needs one existing subnet, from `subnetName` or from the cloud config, and a list returns an error. It also creates the private DNS zone `privatelink.file.<storage endpoint suffix>` (`privatelink.file.core.windows.net` in public Azure) in the VNet resource group, or in `privateDNSZoneResourceGroup`, and the VNet link `vnetLinkName` (default `<vnetName>-vnetlink`), if they do not exist. Use `publicNetworkAccess: Disabled` with it to close the public endpoint. Each file share has its own private endpoint and its own records in the private DNS zone, so each PVC uses one private endpoint, and the limits of Azure apply: a VNet has at most [1,000 private endpoints](https://learn.microsoft.com/azure/azure-resource-manager/management/azure-subscription-service-limits#networking-limits), or 5,000 with [High Scale Private Endpoints](https://learn.microsoft.com/azure/private-link/increase-private-endpoint-vnet-limits), and a private DNS zone has at most 25,000 record sets. Classic uses one private endpoint for each storage account, which holds many file shares, so a cluster with many PVCs can reach the limit of the VNet sooner with Microsoft.FileShares.
 
 ## Using `useDataPlaneAPI: oauth` against private storage accounts
 

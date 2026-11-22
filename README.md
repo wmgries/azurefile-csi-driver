@@ -95,6 +95,7 @@ Install the driver on a Kubernetes cluster:
 - [Volume Cloning](./deploy/example/cloning)
 - [Mount with workload identity](./docs/workload-identity-static-pv-mount.md)
 - [Mount with managed identity](./docs/managed-identity-mount.md)
+- [Microsoft.FileShares (NFS file shares with no storage account)](./docs/driver-parameters.md#microsoftfileshares)
 
 ## Troubleshooting
 
