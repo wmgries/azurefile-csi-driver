@@ -1,0 +1,29 @@
+---
+# A PVC binds to this PV with volumeName: pv-azurefile-fileshares and storageClassName: "".
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  annotations:
+    pv.kubernetes.io/provisioned-by: file.csi.azure.com
+  name: pv-azurefile-fileshares
+spec:
+  capacity:
+    storage: 100Gi  # set it to the size of the file share. Kubernetes uses it to match claims, and it does not resize the file share
+  accessModes:
+    - ReadWriteMany
+  persistentVolumeReclaimPolicy: Retain  # "Delete" deletes only a file share that has the ownership tag of the driver, and fails for any other file share
+  mountOptions:
+    - nconnect=4
+    - noresvport
+    - actimeo=30
+  csi:
+    driver: file.csi.azure.com
+    # the volumeHandle is the Azure resource ID of the file share. Replace the whole value, and use a file share for this PV only
+    volumeHandle: /subscriptions/<subscription-id>/resourceGroups/<resource-group-name>/providers/Microsoft.FileShares/fileShares/<file-share-name>
+    volumeAttributes:
+      protocol: nfs
+      # Without server and shareName, the node reads them from the file share with its own identity (on AKS, the kubelet identity).
+      # That identity needs read access to the file share, for example the Reader role. To skip the read, set both: server is the
+      # hostName of the file share, and shareName is its mountName.
+      # server: "<hostName of the file share>"
+      # shareName: "<mountName of the file share>"

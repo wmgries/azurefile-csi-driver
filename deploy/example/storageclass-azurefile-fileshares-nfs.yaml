@@ -1,0 +1,22 @@
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: azurefile-csi-fileshares-nfs
+provisioner: file.csi.azure.com
+parameters:
+  resourceProvider: Microsoft.FileShares  # use the Microsoft.FileShares resource provider: the file share has no storage account
+  mediaTier: SSD                          # available values: SSD
+  redundancy: Local                       # available values: Local, Zone
+  protocol: nfs                           # Microsoft.FileShares supports NFS only
+  # provisionedIOPS: "3000"               # optional, default depends on the size of the volume
+  # provisionedBandwidth: "100"           # optional, in MiB/s, default depends on the size of the volume
+  # rootSquashType: NoRootSquash          # optional, available values: NoRootSquash, RootSquash, AllSquash
+  # encryptInTransit: "false"             # optional, default is "true", which needs azurefile-proxy on the nodes
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+allowVolumeExpansion: true
+mountOptions:
+  - nconnect=4
+  - noresvport
+  - actimeo=30
