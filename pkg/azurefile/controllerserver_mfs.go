@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -67,17 +68,17 @@ func (d *fileSharesResourceProvider) getFileSharesRPSnapshotClientForSub(subscri
 	return client, nil
 }
 
+// mfsVolumeLockKey is the key of the volume lock of a file share. Azure resource IDs are not case sensitive, and two
+// handles that differ only in case, such as the provider name of a static volume, address the same file share, so
+// they must take the same lock. CreateVolume, DeleteVolume, and CreateSnapshot use it to exclude each other.
+func mfsVolumeLockKey(id MFSVolumeID) string {
+	return strings.ToLower(id.String())
+}
+
 // newMFSClientError returns the error for a client that the driver cannot get. The client factory has no client for
 // the subscription, or the cloud config has no client factory, so the caller cannot fix the request: Internal.
 func newMFSClientError(kind, subscriptionID string, err error) error {
 	return status.Errorf(codes.Internal, "failed to get %s client for subscription %s: %v", kind, subscriptionID, err)
-}
-
-// mfsVolumeLockKey is the key of the volume lock of a file share. Azure resource IDs are not case sensitive, and two
-// handles that differ only in case, such as the provider name of a static volume, address the same file share, so
-// they must take the same lock.
-func mfsVolumeLockKey(id MFSVolumeID) string {
-	return strings.ToLower(id.String())
 }
 
 // newMFSMetricContext starts the metric context of an operation on a Microsoft.FileShares volume or snapshot. The
@@ -312,8 +313,9 @@ func (d *fileSharesResourceProvider) createVolume(ctx context.Context, req *csi.
 	}
 
 	// Differs from classic: two volumes with the same fixed shareName have different names, so the lock of the volume
-	// name does not exclude them. The lock of the file share covers the whole call, so a second request returns Aborted
-	// at once and the sidecar retries it. The retry finds the file share of the first volume and returns AlreadyExists.
+	// name does not exclude them, and neither does a DeleteVolume or a CreateSnapshot of the file share. The lock of the
+	// file share covers the whole call, so a second request returns Aborted at once and the sidecar retries it. The
+	// retry finds the file share of the first volume and returns AlreadyExists.
 	id := MFSVolumeID{SubscriptionID: opts.SubscriptionID, ResourceGroup: opts.ResourceGroup, Name: opts.ShareName}
 	shareLockKey := mfsVolumeLockKey(id)
 	if acquired := d.volumeLocks.TryAcquire(shareLockKey); !acquired {
@@ -449,7 +451,8 @@ func (d *fileSharesResourceProvider) cleanupMFSFileShareOnFailure(requestCtx con
 	klog.V(2).Infof("CreateVolume failed after file share(%s) existed, cleaning up the file share and its private endpoint: %v", id, reason)
 	ctx, cancel := context.WithTimeout(context.Background(), mfsCleanupTimeout)
 	defer cancel()
-	if err := d.deleteMFSFileShare(ctx, client, id); err != nil {
+	// A file share that this call created has no snapshots, so the cleanup does not look for them.
+	if err := d.deleteMFSFileShare(ctx, client, nil, id); err != nil {
 		klog.Warningf("failed to clean up file share(%s) after CreateVolume failed with (%v): %v", id, reason, err)
 	}
 }
@@ -538,17 +541,18 @@ func (d *fileSharesResourceProvider) deleteVolume(ctx context.Context, req *csi.
 		return nil, status.Errorf(codes.InvalidArgument, "invalid delete volume request: %v", req)
 	}
 
-	if acquired := d.volumeLocks.TryAcquire(volumeID); !acquired {
-		return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, volumeID)
-	}
-	defer d.volumeLocks.Release(volumeID)
-
 	// Differs from classic: a handle that does not parse returns InvalidArgument. Classic returns success, which
 	// would let Kubernetes forget the volume while the file share stays in Azure.
 	id, err := GetMFSFileShareInfo(volumeID)
 	if err != nil {
 		return nil, err
 	}
+
+	lockKey := mfsVolumeLockKey(*id)
+	if acquired := d.volumeLocks.TryAcquire(lockKey); !acquired {
+		return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, volumeID)
+	}
+	defer d.volumeLocks.Release(lockKey)
 
 	mc := newMFSMetricContext("controller_delete_volume").WithBasicVolumeInfo(id.ResourceGroup, id.SubscriptionID, d.Name)
 	defer func() {
@@ -559,7 +563,11 @@ func (d *fileSharesResourceProvider) deleteVolume(ctx context.Context, req *csi.
 	if err != nil {
 		return nil, err
 	}
-	if err := d.deleteMFSFileShare(ctx, client, *id); err != nil {
+	snapshotClient, err := d.getFileSharesRPSnapshotClientForSub(id.SubscriptionID)
+	if err != nil {
+		return nil, err
+	}
+	if err := d.deleteMFSFileShare(ctx, client, snapshotClient, *id); err != nil {
 		return nil, err
 	}
 	return &csi.DeleteVolumeResponse{}, nil
@@ -567,8 +575,9 @@ func (d *fileSharesResourceProvider) deleteVolume(ctx context.Context, req *csi.
 
 // deleteMFSFileShare deletes the private endpoint of the file share, and then the file share, if the driver created
 // them, and waits for each operation. A file share that does not exist counts as deleted. The private endpoint comes
-// first, because the service refuses to delete a file share that has a private endpoint connection.
-func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, client filesharesrpclient.Interface, id MFSVolumeID) error {
+// first, because the service refuses to delete a file share that has a private endpoint connection. With a snapshot
+// client, a file share that has snapshots is not touched: see ensureNoMFSSnapshots.
+func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, client filesharesrpclient.Interface, snapshotClient filesharesrpsnapshotclient.Interface, id MFSVolumeID) error {
 	share, err := client.Get(ctx, id.ResourceGroup, id.Name)
 	if err != nil {
 		if isMFSNotFound(err) {
@@ -584,6 +593,19 @@ func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, cli
 	// with no check. A handle has no volume name, so only the tag key counts.
 	if _, found := findMFSTag(share.Tags, mfsVolumeNameTag); !found {
 		return status.Errorf(codes.FailedPrecondition, "file share %s was not created by the driver for a PersistentVolume, so the driver does not delete it: set the reclaim policy of the PersistentVolume to Retain, or delete the file share", id)
+	}
+
+	if snapshotClient != nil {
+		shareGone, err := ensureNoMFSSnapshots(ctx, client, snapshotClient, id)
+		if err != nil {
+			return err
+		}
+		if shareGone {
+			// The file share was deleted after the first read, and a file share with its name can be another one now,
+			// so no delete follows. Only the private endpoint is left, as for a file share that is gone at the first read.
+			klog.V(2).Infof("file share(%s) is gone, skip deleting", id)
+			return d.deleteMFSPrivateEndpoint(ctx, id, share)
+		}
 	}
 
 	// Differs from classic: the private endpoint of the file share is deleted with the file share. Classic never
@@ -604,6 +626,62 @@ func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, cli
 	}
 	klog.V(2).Infof("delete file share %s successfully in %s", id, time.Since(start).Round(time.Millisecond))
 	return nil
+}
+
+// mfsSnapshotNamesInError is the number of snapshot names that the error of a blocked delete lists.
+const mfsSnapshotNamesInError = 3
+
+// ensureNoMFSSnapshots returns FailedPrecondition when the file share has snapshots, so that the delete changes
+// nothing: the snapshots of a file share are deleted with it, and the CSI spec says that a driver whose snapshots do
+// not outlive the volume must refuse the delete and leave the volume as it is. The sidecar retries the delete, which
+// succeeds after the snapshots are deleted. A list that fails is an error and never means "no snapshots". A list that
+// returns not found reports that the file share is gone only when a read of the file share says so too, because the 404
+// of a later page names the URL of that page. The caller then sends no delete, because the file share it read is gone.
+// Otherwise the delete is refused with Internal, with the reason of the second read, and retried.
+//
+// Differs from classic: classic deletes the file share and its snapshots with the management API, and fails with
+// Internal through the data plane API, where the service refuses with ShareHasSnapshots. The service has no option to
+// refuse the delete of a file share that has snapshots, so this is a read before the delete. A snapshot that
+// CreateSnapshot adds in between is deleted with the file share, except that CreateSnapshot and DeleteVolume of one
+// volume exclude each other through the volume lock.
+func ensureNoMFSSnapshots(ctx context.Context, shareClient filesharesrpclient.Interface, snapshotClient filesharesrpsnapshotclient.Interface, id MFSVolumeID) (shareGone bool, err error) {
+	snapshots, err := snapshotClient.List(ctx, id.ResourceGroup, id.Name)
+	if err != nil {
+		if !isMFSNotFound(err) {
+			return false, toMFSStatusError(err, id.String())
+		}
+		_, getErr := shareClient.Get(ctx, id.ResourceGroup, id.Name)
+		if getErr != nil && isMFSNotFound(getErr) {
+			return true, nil
+		}
+		confirmation := "the file share still exists"
+		if getErr != nil {
+			confirmation = "the read of the file share failed: " + mfsErrorText(getErr)
+		}
+		return false, status.Errorf(codes.Internal, "the list of the snapshots returned not found, and the file share was not confirmed missing (%s), so the driver does not delete it: %s", confirmation, status.Convert(toMFSStatusError(err, id.String())).Message())
+	}
+	if len(snapshots) == 0 {
+		return false, nil
+	}
+
+	var names []string
+	for _, snapshot := range snapshots {
+		if snapshot != nil && ptr.Deref(snapshot.Name, "") != "" {
+			names = append(names, *snapshot.Name)
+		}
+	}
+	sort.Strings(names)
+	shown := names[:min(len(names), mfsSnapshotNamesInError)]
+	listed := strings.Join(shown, ", ")
+	if more := len(snapshots) - len(shown); more > 0 {
+		if listed == "" {
+			listed = fmt.Sprintf("%d with no name", more)
+		} else {
+			listed += fmt.Sprintf(" and %d more", more)
+		}
+	}
+	klog.V(2).Infof("file share(%s) has %d snapshots, so it is not deleted: %s", id, len(snapshots), listed)
+	return false, status.Errorf(codes.FailedPrecondition, "file share %s has snapshots (%s), so the driver does not delete it: delete these snapshots in Azure, or delete their VolumeSnapshots if the deletion policy is Delete, and the delete is retried", id, listed)
 }
 
 // controllerExpandVolume grows the file share that a volume handle names. The checks come in
@@ -873,8 +951,9 @@ func newMFSSnapshotID(share MFSVolumeID, name string) (*MFSSnapshotID, error) {
 // createSnapshot creates a snapshot of the file share that the source volume handle names, or
 // returns the snapshot of this name when the file share has it already. The steps follow the classic createSnapshot:
 // check the request, parse the parameters, start the metric, look for the snapshot, create it, and return it. As in
-// classic, there is no lock and no check of the driver capabilities. A second create of the same name at the same
-// time ends with one snapshot in the file share, because the service keeps one snapshot for a name within a file share.
+// classic, there is no check of the driver capabilities. A second create of the same name that another driver process
+// sends at the same time ends with one snapshot in the file share, because the service keeps one snapshot for a name
+// within a file share.
 //
 // The snapshot ID is the resource ID of the snapshot. The initiator of the snapshot is the volume handle: the driver
 // does not know the resource ID of the AKS cluster, and the service does not accept another value for the same
@@ -904,6 +983,15 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 	if err != nil {
 		return nil, err
 	}
+
+	// Differs from classic: CreateSnapshot and DeleteVolume of one volume exclude each other in one driver process, so
+	// that a delete cannot pass its check for snapshots while this call adds one. The loser returns Aborted, and the
+	// sidecar retries. Two creates of one volume exclude each other too.
+	lockKey := mfsVolumeLockKey(*shareID)
+	if acquired := d.volumeLocks.TryAcquire(lockKey); !acquired {
+		return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, sourceVolumeID)
+	}
+	defer d.volumeLocks.Release(lockKey)
 
 	mc := newMFSMetricContext("controller_create_snapshot").WithBasicVolumeInfo(shareID.ResourceGroup, shareID.SubscriptionID, d.Name)
 	defer func() {

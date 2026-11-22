@@ -215,6 +215,16 @@ func newMFSDowngradeNotAllowedError(err error, resourceID string, allowedAt time
 
 // getMFSErrorMessage returns error.message from the ARM error body. The full text of a ResponseError
 // has the whole request and response, which is too long for a gRPC message.
+// mfsErrorText returns the message that an ARM error has for the customer, and the text of an error that is not an ARM
+// error. It is for an error that a message carries as a reason, next to the error that the call returns.
+func mfsErrorText(err error) string {
+	var respErr *azcore.ResponseError
+	if errors.As(err, &respErr) {
+		return getMFSErrorMessage(respErr)
+	}
+	return err.Error()
+}
+
 func getMFSErrorMessage(respErr *azcore.ResponseError) string {
 	if respErr.RawResponse != nil {
 		if body, err := runtime.Payload(respErr.RawResponse); err == nil {
