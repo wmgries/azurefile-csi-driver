@@ -64,6 +64,16 @@ type fileSharesResourceProvider struct{ *Driver } // Microsoft.FileShares
 var _ resourceProvider = &storageResourceProvider{}
 var _ resourceProvider = &fileSharesResourceProvider{}
 
+// metricResourceProvider returns the value of the resource_provider label of a node operation on this volume handle,
+// because the node code of classic serves both providers. It follows the ID and not the driver option, so a handle of
+// Microsoft.FileShares counts under that provider also while the option is off.
+func metricResourceProvider(id string) string {
+	if isMFSResourceID(id) {
+		return microsoftFileShares
+	}
+	return microsoftStorage
+}
+
 // getResourceProvider selects the provider for a volume handle or a snapshot ID. With the Microsoft.FileShares driver
 // option off, every ID goes to the storage provider. The RPCs that name a volume or a snapshot in the request use
 // getResourceProviderForID, which returns an error for a Microsoft.FileShares ID while the option is off.

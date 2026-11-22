@@ -32,33 +32,35 @@ The Azure File CSI driver exposes the following custom metrics:
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `azurefile_csi_driver_operation_duration_seconds` | Histogram | `operation`, `success` | Duration of CSI operations in seconds |
-| `azurefile_csi_driver_operation_duration_seconds_labeled` | Histogram | `operation`, `success`, `protocol`, `storage_account_type` | Duration of CSI operations with additional labels |
-| `azurefile_csi_driver_operations_total` | Counter | `operation`, `success` | Total number of CSI operations |
+| `azurefile_csi_driver_operation_duration_seconds` | Histogram | `operation`, `success`, `resource_provider` | Duration of CSI operations in seconds |
+| `azurefile_csi_driver_operation_duration_seconds_labeled` | Histogram | `operation`, `success`, `protocol`, `storage_account_type`, `resource_provider` | Duration of CSI operations with additional labels |
+| `azurefile_csi_driver_operations_total` | Counter | `operation`, `success`, `resource_provider` | Total number of CSI operations |
 
 **Label Values:**
 - `operation`: `controller_create_volume`, `controller_delete_volume`, `controller_create_snapshot`, `controller_delete_snapshot`, `controller_expand_volume`
 - `success`: `true`, `false`
 - `protocol`: `SMB`, `NFS`
 - `storage_account_type`: `Premium_LRS`, `Premium_ZRS`, `Standard_LRS`, `StandardV2_LRS`, `Standard_GRS`, `Standard_ZRS`, etc.
+- `resource_provider`: `Microsoft.Storage` (a file share in a storage account) or `Microsoft.FileShares` (a file share that is a top-level resource, with no storage account). Both providers use the same operation names, so filter on this label to tell them apart.
 
 ### Node Metrics (port 29615)
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `azurefile_csi_driver_operation_duration_seconds` | Histogram | `operation`, `success` | Duration of CSI operations in seconds |
-| `azurefile_csi_driver_operations_total` | Counter | `operation`, `success` | Total number of CSI operations |
-| `azurefile_csi_driver_mount_operations_total` | Counter | `operation`, `success`, `protocol`, `storage_account`, `subscription_id`, `mount_error_reason` | Total number of mount-path executions, labeled with the target storage account identity (on failures) and a classified error reason. Used to track mount failures for a single file share across many nodes/clusters/subscriptions. |
+| `azurefile_csi_driver_operation_duration_seconds` | Histogram | `operation`, `success`, `resource_provider` | Duration of CSI operations in seconds |
+| `azurefile_csi_driver_operations_total` | Counter | `operation`, `success`, `resource_provider` | Total number of CSI operations |
+| `azurefile_csi_driver_mount_operations_total` | Counter | `operation`, `success`, `protocol`, `storage_account`, `subscription_id`, `mount_error_reason`, `resource_provider` | Total number of mount-path executions, labeled with the target storage account identity (on failures) and a classified error reason. Used to track mount failures for a single file share across many nodes/clusters/subscriptions. |
 
 **Label Values:**
 - `operation`: `node_stage_volume`, `node_unstage_volume`, `node_publish_volume`, `node_unpublish_volume`, `inline_mount`
 - `success`: `true`, `false`
+- `resource_provider`: `Microsoft.Storage` or `Microsoft.FileShares`, taken from the volume ID of the request, so a Microsoft.FileShares volume counts under its provider on the node too.
 
 Ephemeral (inline) volume `NodePublishVolume` calls are tracked through `operations_total` with `operation="inline_mount"`, so they can be distinguished from persistent publishes without a dedicated metric.
 
 **Details of `mount_operations_total`**
 - `operation`: `node_stage_volume_mount` (the mount command).
-  - For disk-on-file (vhd) volumes a single `NodeStageVolume` emits two rows: the SMB mount (`protocol="cifs"`) and the inner disk mount (`protocol="disk"`), so filter `protocol="cifs"`/`"nfs"` when counting share mounts to avoid double-counting those volumes.
+  - For disk-on-file (vhd) volumes a single `NodeStageVolume` emits two rows: the mount of the share (for example `protocol="cifs"`) and the inner disk mount (`protocol="disk"`), so exclude `protocol="disk"` (for example `protocol!="disk"`) when counting share mounts to avoid double-counting those volumes. The mount of a share has the protocol `cifs`, `nfs`, or `aznfs`, which Microsoft.FileShares volumes use by default.
 - `protocol`: `SMB`/`cifs`, `NFS`/`nfs`, `aznfs`, or `disk`.
 - `storage_account`, `subscription_id`: the target share's storage account and subscription. **Populated only on failed mounts** (`success="false"`); successful mounts leave these blank so steady-state cardinality stays bounded to the small set of distinct *failing* shares/subscriptions rather than every share ever mounted on the node. `file_share` and `resource_group` are intentionally never recorded (file_share is per-PVC high-cardinality; resource_group adds no attribution value beyond account + subscription).
 - `mount_error_reason`: `""` on success, otherwise one of `timeout`, `network`, `stale` (retryable/transient), `busy` (target/resource busy, often already mounted), `enoent` (ambiguous, see below), `access_denied`, or `other`.

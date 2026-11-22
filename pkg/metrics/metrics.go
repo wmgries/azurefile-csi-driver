@@ -39,6 +39,13 @@ const (
 	StorageAccount = "storage_account"
 	// SubscriptionID identifies the subscription that owns the mount target (on failure).
 	SubscriptionID = "subscription_id"
+	// ResourceProvider says which Azure resource provider owns the volume: Microsoft.Storage for a file share in a
+	// storage account, or Microsoft.FileShares. Every series has it. It is a field of the metric context and not an
+	// entry of its labels, because the labeled histogram records an operation only when the labels have an entry.
+	ResourceProvider = "resource_provider"
+
+	// DefaultResourceProvider is the value of the resource_provider label of a metric context that sets none.
+	DefaultResourceProvider = "Microsoft.Storage"
 )
 
 var (
@@ -50,7 +57,7 @@ var (
 			Buckets:        []float64{0.1, 0.2, 0.5, 1, 5, 10, 15, 20, 30, 40, 50, 60, 100, 200, 300},
 			StabilityLevel: metrics.ALPHA,
 		},
-		[]string{"operation", "success"},
+		[]string{"operation", "success", ResourceProvider},
 	)
 
 	operationDurationWithLabels = metrics.NewHistogramVec(
@@ -61,7 +68,7 @@ var (
 			Buckets:        []float64{0.1, 0.2, 0.5, 1, 5, 10, 15, 20, 30, 40, 50, 60, 100, 200, 300},
 			StabilityLevel: metrics.ALPHA,
 		},
-		[]string{"operation", "success", Protocol, StorageAccountType},
+		[]string{"operation", "success", Protocol, StorageAccountType, ResourceProvider},
 	)
 
 	// mountOperationsTotal is a dedicated counter for mount-path operations. It
@@ -75,7 +82,7 @@ var (
 			Help:           "Total number of mount command executions, labeled by target identity and error reason",
 			StabilityLevel: metrics.ALPHA,
 		},
-		[]string{"operation", "success", Protocol, StorageAccount, SubscriptionID, MountErrorReason},
+		[]string{"operation", "success", Protocol, StorageAccount, SubscriptionID, MountErrorReason, ResourceProvider},
 	)
 
 	operationTotal = metrics.NewCounterVec(
@@ -85,7 +92,7 @@ var (
 			Help:           "Total number of CSI operations",
 			StabilityLevel: metrics.ALPHA,
 		},
-		[]string{"operation", "success"},
+		[]string{"operation", "success", ResourceProvider},
 	)
 )
 
@@ -98,22 +105,33 @@ func init() {
 
 // CSIMetricContext represents the context for CSI operation metrics
 type CSIMetricContext struct {
-	operation     string
-	volumeContext []interface{}
-	start         time.Time
-	labels        map[string]string
-	logLevel      int32
+	operation        string
+	resourceProvider string
+	volumeContext    []interface{}
+	start            time.Time
+	labels           map[string]string
+	logLevel         int32
 }
 
 // NewCSIMetricContext creates a new CSI metric context
 func NewCSIMetricContext(operation string) *CSIMetricContext {
 	return &CSIMetricContext{
-		operation:     operation,
-		volumeContext: []interface{}{},
-		start:         time.Now(),
-		labels:        make(map[string]string),
-		logLevel:      3,
+		operation:        operation,
+		resourceProvider: DefaultResourceProvider,
+		volumeContext:    []interface{}{},
+		start:            time.Now(),
+		labels:           make(map[string]string),
+		logLevel:         3,
 	}
+}
+
+// WithResourceProvider sets the value of the resource_provider label. An empty value keeps the current value, so a
+// caller that has no provider to name does not create a series with an empty label.
+func (mc *CSIMetricContext) WithResourceProvider(resourceProvider string) *CSIMetricContext {
+	if resourceProvider != "" {
+		mc.resourceProvider = resourceProvider
+	}
+	return mc
 }
 
 // WithBasicVolumeInfo adds the standard volume-related context to the metric context
@@ -166,8 +184,8 @@ func (mc *CSIMetricContext) Observe(success bool) {
 	}
 
 	// Always record basic metrics
-	operationDuration.WithLabelValues(mc.operation, successStr).Observe(duration)
-	operationTotal.WithLabelValues(mc.operation, successStr).Inc()
+	operationDuration.WithLabelValues(mc.operation, successStr, mc.resourceProvider).Observe(duration)
+	operationTotal.WithLabelValues(mc.operation, successStr, mc.resourceProvider).Inc()
 
 	// Record detailed metrics if labels are present
 	if len(mc.labels) > 0 {
@@ -179,6 +197,7 @@ func (mc *CSIMetricContext) Observe(success bool) {
 			successStr,
 			protocol,
 			storageAccountType,
+			mc.resourceProvider,
 		).Observe(duration)
 	}
 
@@ -230,5 +249,6 @@ func (mc *CSIMetricContext) ObserveMountWithLabels(success bool, labelPairs ...s
 		account,
 		subscriptionID,
 		mc.labels[MountErrorReason],
+		mc.resourceProvider,
 	).Inc()
 }

@@ -80,6 +80,12 @@ func mfsVolumeLockKey(id MFSVolumeID) string {
 	return strings.ToLower(id.String())
 }
 
+// newMFSMetricContext starts the metric context of an operation on a Microsoft.FileShares volume or snapshot. The
+// operation names are the ones of classic, and the resource_provider label tells the two apart.
+func newMFSMetricContext(operation string) *csiMetrics.CSIMetricContext {
+	return csiMetrics.NewCSIMetricContext(operation).WithResourceProvider(microsoftFileShares)
+}
+
 // findMFSTag returns the value of the tag with this name on a resource, and whether the resource has the tag.
 // The service keeps the case of a tag name, but a tag name is not case sensitive.
 func findMFSTag(tags map[string]*string, name string) (string, bool) {
@@ -315,19 +321,25 @@ func (d *fileSharesResourceProvider) createVolume(ctx context.Context, req *csi.
 	}
 	defer d.volumeLocks.Release(shareLockKey)
 
+	var volumeID string
+	// Differs from classic: the context starts before the service endpoint step, so a subnet that cannot be read or
+	// updated counts as a failed create. Classic starts its context after that step. The service endpoint is the
+	// default network, so without this, a cluster whose identity cannot update the subnet fails every PVC and the
+	// failure counter of the provider stays at zero.
+	mc := newMFSMetricContext("controller_create_volume").WithBasicVolumeInfo(opts.ResourceGroup, opts.SubscriptionID, d.Name)
+	isOperationSucceeded := false
+	defer func() {
+		// Differs from classic: the file share has no SKU, so the type is the media tier and the redundancy.
+		mc.WithAdditionalVolumeInfo(VolumeID, volumeID).ObserveWithLabels(isOperationSucceeded,
+			csiMetrics.Protocol, nfs, csiMetrics.StorageAccountType, fmt.Sprintf("%s_%s", opts.MediaTier, opts.Redundancy))
+	}()
+
 	if strings.EqualFold(opts.NetworkEndpointType, serviceEndpoint) {
 		// set AllowedSubnets for the file share firewall setting
 		if opts.AllowedSubnets, err = d.updateSubnetServiceEndpoints(ctx, opts.VNetResourceGroup, opts.VNetName, opts.SubnetName); err != nil {
 			return nil, status.Errorf(codes.Internal, "update service endpoints failed with error: %v", err)
 		}
 	}
-
-	var volumeID string
-	mc := csiMetrics.NewCSIMetricContext("controller_create_volume").WithBasicVolumeInfo(opts.ResourceGroup, opts.SubscriptionID, d.Name)
-	isOperationSucceeded := false
-	defer func() {
-		mc.WithAdditionalVolumeInfo(VolumeID, volumeID).Observe(isOperationSucceeded)
-	}()
 
 	client, err := d.getFileSharesRPClientForSub(id.SubscriptionID)
 	if err != nil {
@@ -538,7 +550,7 @@ func (d *fileSharesResourceProvider) deleteVolume(ctx context.Context, req *csi.
 		return nil, err
 	}
 
-	mc := csiMetrics.NewCSIMetricContext("controller_delete_volume").WithBasicVolumeInfo(id.ResourceGroup, id.SubscriptionID, d.Name)
+	mc := newMFSMetricContext("controller_delete_volume").WithBasicVolumeInfo(id.ResourceGroup, id.SubscriptionID, d.Name)
 	defer func() {
 		mc.WithAdditionalVolumeInfo(VolumeID, volumeID).Observe(returnedErr == nil)
 	}()
@@ -618,7 +630,7 @@ func (d *fileSharesResourceProvider) controllerExpandVolume(ctx context.Context,
 		return nil, err
 	}
 
-	mc := csiMetrics.NewCSIMetricContext("controller_expand_volume").WithBasicVolumeInfo(id.ResourceGroup, id.SubscriptionID, d.Name)
+	mc := newMFSMetricContext("controller_expand_volume").WithBasicVolumeInfo(id.ResourceGroup, id.SubscriptionID, d.Name)
 	isOperationSucceeded := false
 	defer func() {
 		mc.WithAdditionalVolumeInfo(VolumeID, volumeID).Observe(isOperationSucceeded)
@@ -691,7 +703,7 @@ func (d *fileSharesResourceProvider) controllerModifyVolume(ctx context.Context,
 		return nil, err
 	}
 
-	mc := csiMetrics.NewCSIMetricContext("controller_modify_volume").WithBasicVolumeInfo(id.ResourceGroup, id.SubscriptionID, d.Name)
+	mc := newMFSMetricContext("controller_modify_volume").WithBasicVolumeInfo(id.ResourceGroup, id.SubscriptionID, d.Name)
 	isOperationSucceeded := false
 	defer func() {
 		mc.WithAdditionalVolumeInfo(VolumeID, volumeID).Observe(isOperationSucceeded)
@@ -893,7 +905,7 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 		return nil, err
 	}
 
-	mc := csiMetrics.NewCSIMetricContext("controller_create_snapshot").WithBasicVolumeInfo(shareID.ResourceGroup, shareID.SubscriptionID, d.Name)
+	mc := newMFSMetricContext("controller_create_snapshot").WithBasicVolumeInfo(shareID.ResourceGroup, shareID.SubscriptionID, d.Name)
 	defer func() {
 		mc.WithAdditionalVolumeInfo(SourceResourceID, sourceVolumeID, SnapshotName, snapshotName).Observe(returnedErr == nil)
 	}()
@@ -991,7 +1003,7 @@ func (d *fileSharesResourceProvider) deleteSnapshot(ctx context.Context, req *cs
 		return nil, err
 	}
 
-	mc := csiMetrics.NewCSIMetricContext("controller_delete_snapshot").WithBasicVolumeInfo(id.Share.ResourceGroup, id.Share.SubscriptionID, d.Name)
+	mc := newMFSMetricContext("controller_delete_snapshot").WithBasicVolumeInfo(id.Share.ResourceGroup, id.Share.SubscriptionID, d.Name)
 	// Differs from classic: a snapshot that does not exist counts as a success of the operation. Classic records it as a failure.
 	defer func() {
 		mc.WithAdditionalVolumeInfo(SnapshotID, snapshotID).Observe(returnedErr == nil)

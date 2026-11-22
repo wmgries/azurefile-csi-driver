@@ -17,6 +17,9 @@ limitations under the License.
 package metrics
 
 import (
+	"reflect"
+	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -474,6 +477,156 @@ func TestCSIMetricContext_ObserveMountWithLabels(t *testing.T) {
 	}
 }
 
+// seriesOf returns the series of one metric of the driver that belong to an operation. The key of a series is its labels
+// without the operation, sorted by name, and the value is the count of its counter or the sample count of its histogram,
+// so a series that was looked up and never observed shows as 0. The label names are literals, because they are the names
+// that a dashboard matches, so a change of a constant fails a test.
+func seriesOf(t *testing.T, metric, operation string) map[string]float64 {
+	t.Helper()
+	families, err := legacyregistry.DefaultGatherer.Gather()
+	if err != nil {
+		t.Fatalf("failed to gather metrics: %v", err)
+	}
+	series := map[string]float64{}
+	for _, family := range families {
+		if family.GetName() != "azurefile_csi_driver_"+metric {
+			continue
+		}
+		for _, m := range family.GetMetric() {
+			labels := map[string]string{}
+			var pairs []string
+			for _, l := range m.GetLabel() {
+				labels[l.GetName()] = l.GetValue()
+				if l.GetName() != "operation" {
+					pairs = append(pairs, l.GetName()+"="+l.GetValue())
+				}
+			}
+			if labels["operation"] != operation {
+				continue
+			}
+			sort.Strings(pairs)
+			value := m.GetCounter().GetValue()
+			if m.GetHistogram() != nil {
+				value = float64(m.GetHistogram().GetSampleCount())
+			}
+			series[strings.Join(pairs, ",")] = value
+		}
+	}
+	return series
+}
+
+func expectSeries(t *testing.T, metric, operation string, want map[string]float64) {
+	t.Helper()
+	if got := seriesOf(t, metric, operation); !reflect.DeepEqual(got, want) {
+		t.Errorf("%s of %s: expected the series %v, got %v", metric, operation, want, got)
+	}
+}
+
+func resetAllSeries() {
+	operationDuration.Reset()
+	operationTotal.Reset()
+	operationDurationWithLabels.Reset()
+	mountOperationsTotal.Reset()
+}
+
+// A context that names no provider is a classic operation, so every classic series has the default value. The literals
+// are the values of the label that a dashboard matches, so a change of the constants must fail here.
+func TestCSIMetricContext_ResourceProviderLabel(t *testing.T) {
+	resetAllSeries()
+
+	NewCSIMetricContext("rp_test").Observe(true)
+	NewCSIMetricContext("rp_test").WithResourceProvider("Microsoft.FileShares").Observe(true)
+	NewCSIMetricContext("rp_test").WithResourceProvider("Microsoft.FileShares").Observe(false)
+
+	want := map[string]float64{
+		"resource_provider=Microsoft.Storage,success=true":     1,
+		"resource_provider=Microsoft.FileShares,success=true":  1,
+		"resource_provider=Microsoft.FileShares,success=false": 1,
+	}
+	expectSeries(t, "operation_duration_seconds", "rp_test", want)
+	expectSeries(t, "operations_total", "rp_test", want)
+}
+
+// The labeled histogram records an operation only when the context has labels. The provider is not one of them, so a
+// context that sets only the provider must not add a series with an empty protocol and an empty storage_account_type.
+func TestCSIMetricContext_ResourceProviderAloneDoesNotUseLabeledHistogram(t *testing.T) {
+	resetAllSeries()
+
+	NewCSIMetricContext("rp_alone").Observe(true)
+	NewCSIMetricContext("rp_alone").WithResourceProvider("Microsoft.FileShares").Observe(true)
+	expectSeries(t, "operation_duration_seconds_labeled", "rp_alone", map[string]float64{})
+	expectSeries(t, "operation_duration_seconds", "rp_alone", map[string]float64{
+		"resource_provider=Microsoft.Storage,success=true":    1,
+		"resource_provider=Microsoft.FileShares,success=true": 1,
+	})
+}
+
+// Both providers write the same protocol and storage account type, so only the provider tells the series apart. The three
+// calls set the labels and the provider in different orders: a provider that is set after a label, and before another,
+// must not drop a label, and a label must not drop the provider.
+func TestCSIMetricContext_ResourceProviderWithLabels(t *testing.T) {
+	resetAllSeries()
+
+	NewCSIMetricContext("rp_labeled").ObserveWithLabels(true, Protocol, "NFS", StorageAccountType, "Premium_LRS")
+	NewCSIMetricContext("rp_labeled").WithLabel(Protocol, "NFS").WithResourceProvider("Microsoft.FileShares").WithLabel(StorageAccountType, "Premium_LRS").Observe(true)
+	NewCSIMetricContext("rp_labeled").WithResourceProvider("Microsoft.FileShares").ObserveWithLabels(false, Protocol, "NFS", StorageAccountType, "Premium_LRS")
+
+	expectSeries(t, "operation_duration_seconds_labeled", "rp_labeled", map[string]float64{
+		"protocol=NFS,resource_provider=Microsoft.Storage,storage_account_type=Premium_LRS,success=true":     1,
+		"protocol=NFS,resource_provider=Microsoft.FileShares,storage_account_type=Premium_LRS,success=true":  1,
+		"protocol=NFS,resource_provider=Microsoft.FileShares,storage_account_type=Premium_LRS,success=false": 1,
+	})
+	expectSeries(t, "operation_duration_seconds", "rp_labeled", map[string]float64{
+		"resource_provider=Microsoft.Storage,success=true":     1,
+		"resource_provider=Microsoft.FileShares,success=true":  1,
+		"resource_provider=Microsoft.FileShares,success=false": 1,
+	})
+	expectSeries(t, "operations_total", "rp_labeled", map[string]float64{
+		"resource_provider=Microsoft.Storage,success=true":     1,
+		"resource_provider=Microsoft.FileShares,success=true":  1,
+		"resource_provider=Microsoft.FileShares,success=false": 1,
+	})
+}
+
+// An empty value is not a provider. It must not replace the default, or an earlier value, with an empty label.
+func TestCSIMetricContext_WithResourceProvider(t *testing.T) {
+	tests := []struct {
+		name string
+		mc   *CSIMetricContext
+		want string
+	}{
+		{"no call", NewCSIMetricContext("op"), "Microsoft.Storage"},
+		{"empty value", NewCSIMetricContext("op").WithResourceProvider(""), "Microsoft.Storage"},
+		{"a value", NewCSIMetricContext("op").WithResourceProvider("Microsoft.FileShares"), "Microsoft.FileShares"},
+		{"a value, then an empty value", NewCSIMetricContext("op").WithResourceProvider("Microsoft.FileShares").WithResourceProvider(""), "Microsoft.FileShares"},
+		{"the last value", NewCSIMetricContext("op").WithResourceProvider("A").WithResourceProvider("B"), "B"},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			if test.mc.resourceProvider != test.want {
+				t.Errorf("expected the provider %q, got %q", test.want, test.mc.resourceProvider)
+			}
+		})
+	}
+}
+
+// The mount counter has the label too, because classic also mounts NFS, so the protocol cannot tell the providers apart.
+func TestCSIMetricContext_ObserveMountWithLabels_ResourceProvider(t *testing.T) {
+	resetAllSeries()
+
+	NewCSIMetricContext("rp_mount").ObserveMountWithLabels(true, Protocol, "nfs")
+	NewCSIMetricContext("rp_mount").WithResourceProvider("Microsoft.FileShares").ObserveMountWithLabels(true, Protocol, "nfs")
+	NewCSIMetricContext("rp_mount").WithResourceProvider("Microsoft.FileShares").ObserveMountWithLabels(false, Protocol, "nfs",
+		StorageAccount, "acct", SubscriptionID, "sub", MountErrorReason, "timeout")
+
+	expectSeries(t, "mount_operations_total", "rp_mount", map[string]float64{
+		"mount_error_reason=,protocol=nfs,resource_provider=Microsoft.Storage,storage_account=,subscription_id=,success=true":                   1,
+		"mount_error_reason=,protocol=nfs,resource_provider=Microsoft.FileShares,storage_account=,subscription_id=,success=true":                1,
+		"mount_error_reason=timeout,protocol=nfs,resource_provider=Microsoft.FileShares,storage_account=acct,subscription_id=sub,success=false": 1,
+	})
+	expectSeries(t, "operations_total", "rp_mount", map[string]float64{})
+}
+
 func BenchmarkCSIMetricContext_Observe(b *testing.B) {
 	mc := NewCSIMetricContext("benchmark_test").WithBasicVolumeInfo("test-rg", "test-sub", "test-source")
 	b.ResetTimer()
@@ -499,8 +652,8 @@ func BenchmarkMetricsRecordingOnly(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		// Directly record metrics without duration calculation
-		operationDuration.WithLabelValues("benchmark_test", "true").Observe(0.001) // Fixed small duration
-		operationTotal.WithLabelValues("benchmark_test", "true").Inc()
+		operationDuration.WithLabelValues("benchmark_test", "true", DefaultResourceProvider).Observe(0.001) // Fixed small duration
+		operationTotal.WithLabelValues("benchmark_test", "true", DefaultResourceProvider).Inc()
 	}
 }
 

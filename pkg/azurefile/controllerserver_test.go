@@ -3148,8 +3148,13 @@ var _ = ginkgo.Describe("TestControllerExpandVolume", func() {
 			}, nil).AnyTimes()
 
 			expectErr := status.Errorf(codes.Internal, "expand volume error: test error")
+			storageBefore := operationCount("controller_expand_volume", storageProviderLabel, "false")
+			fileSharesBefore := operationCount("controller_expand_volume", fileSharesProviderLabel, "false")
 			_, err := d.ControllerExpandVolume(ctx, req)
 			gomega.Expect(err).To(gomega.Equal(expectErr))
+			// A classic RPC counts under Microsoft.Storage, and the failure is a failed operation.
+			gomega.Expect(operationCount("controller_expand_volume", storageProviderLabel, "false") - storageBefore).To(gomega.Equal(1.0))
+			gomega.Expect(operationCount("controller_expand_volume", fileSharesProviderLabel, "false") - fileSharesBefore).To(gomega.BeZero())
 		})
 	})
 	ginkgo.When("get account info failed", func() {

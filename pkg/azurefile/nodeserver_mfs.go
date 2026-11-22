@@ -43,11 +43,11 @@ func hasClassicMountKeys(volumeContext map[string]string) bool {
 
 // getNodeStageContext returns the volume context that the classic mount code of NodeStageVolume reads, and counts an
 // error as a failed node_stage_volume. The metric context of NodeStageVolume starts after this step, as in classic,
-// where this step cannot fail. For a Microsoft.FileShares volume the step can fail, for example when the provider
-// reads the file share from ARM and the identity of the node has no role, and a volume that cannot be staged must show
-// in the metric. A classic volume gets its context back with no error, so its metrics do not change.
+// where this step cannot fail. Differs from classic: for a Microsoft.FileShares volume the step can fail, for example
+// when the provider reads the file share from ARM and the identity of the node has no role, and a volume that cannot
+// be staged must show in the metric. A classic volume gets its context back with no error, so it adds no observation.
 func (d *Driver) getNodeStageContext(ctx context.Context, volumeID string, volumeContext map[string]string) (map[string]string, error) {
-	mc := csiMetrics.NewCSIMetricContext("node_stage_volume").WithBasicVolumeInfo(d.cloud.ResourceGroup, "", d.Name)
+	mc := csiMetrics.NewCSIMetricContext("node_stage_volume").WithBasicVolumeInfo(d.cloud.ResourceGroup, "", d.Name).WithResourceProvider(metricResourceProvider(volumeID))
 	stageContext, err := d.getResourceProvider(volumeID).getNodeStageVolumeContext(ctx, volumeID, volumeContext)
 	// The classic mount code takes the account name from the volume handle, which an MFS handle cannot give. A volume
 	// that has server, shareName, and storageAccount in its context does not need the handle, so it mounts through the

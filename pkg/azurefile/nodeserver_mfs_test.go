@@ -30,7 +30,6 @@ import (
 	"go.uber.org/mock/gomock"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-	"k8s.io/component-base/metrics/legacyregistry"
 
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpclient/mock_filesharesrpclient"
@@ -38,41 +37,25 @@ import (
 	"sigs.k8s.io/cloud-provider-azure/pkg/provider/storage"
 )
 
-// nodeStageCount returns the count of node_stage_volume operations with the success label, from the counter of the
-// metrics package.
-func nodeStageCount(success string) float64 {
-	families, err := legacyregistry.DefaultGatherer.Gather()
-	gomega.Expect(err).NotTo(gomega.HaveOccurred())
-	for _, family := range families {
-		if family.GetName() != "azurefile_csi_driver_operations_total" {
-			continue
-		}
-		for _, metric := range family.GetMetric() {
-			labels := map[string]string{}
-			for _, label := range metric.GetLabel() {
-				labels[label.GetName()] = label.GetValue()
-			}
-			if labels["operation"] == "node_stage_volume" && labels["success"] == success {
-				return metric.GetCounter().GetValue()
-			}
-		}
-	}
-	return 0
-}
-
 var _ = ginkgo.DescribeTable("getNodeStageContext counts a failed stage of a Microsoft.FileShares volume",
 	func(ctx context.Context, enableMFS bool, volumeID string, volumeContext map[string]string, expectedCode codes.Code, expectedFailed float64) {
 		d := NewFakeDriver()
 		d.cloud = &storage.AccountRepo{}
 		d.enableMicrosoftFileShares = enableMFS
-		failedBefore, succeededBefore := nodeStageCount("false"), nodeStageCount("true")
+		const operation = "node_stage_volume"
+		fileSharesFailedBefore, storageFailedBefore := operationCount(operation, fileSharesProviderLabel, "false"), operationCount(operation, storageProviderLabel, "false")
+		fileSharesSucceededBefore, storageSucceededBefore := operationCount(operation, fileSharesProviderLabel, "true"), operationCount(operation, storageProviderLabel, "true")
 
 		_, err := d.getNodeStageContext(ctx, volumeID, volumeContext)
 
 		gomega.Expect(status.Code(err)).To(gomega.Equal(expectedCode))
-		gomega.Expect(nodeStageCount("false") - failedBefore).To(gomega.Equal(expectedFailed))
+		// An error of this step is a stage of an MFS volume that failed, and it counts under that provider only
+		// (catches: a context with no provider, which counts a Microsoft.FileShares volume as classic).
+		gomega.Expect(operationCount(operation, fileSharesProviderLabel, "false") - fileSharesFailedBefore).To(gomega.Equal(expectedFailed))
+		gomega.Expect(operationCount(operation, storageProviderLabel, "false") - storageFailedBefore).To(gomega.BeZero())
 		// The metric context of NodeStageVolume counts a stage that succeeds, so this step never does.
-		gomega.Expect(nodeStageCount("true") - succeededBefore).To(gomega.BeZero())
+		gomega.Expect(operationCount(operation, fileSharesProviderLabel, "true") - fileSharesSucceededBefore).To(gomega.BeZero())
+		gomega.Expect(operationCount(operation, storageProviderLabel, "true") - storageSucceededBefore).To(gomega.BeZero())
 	},
 	ginkgo.Entry("an error of the provider", true,
 		"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.FileShares/fileShares/share1",

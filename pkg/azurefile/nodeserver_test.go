@@ -1218,6 +1218,12 @@ func TestNodeStageVolume(t *testing.T) {
 		// emptyCloudConfig runs the row with the cloud config that a node gets with --allow-empty-cloud-config: no
 		// environment and no client factory.
 		emptyCloudConfig bool
+		// wantMetrics is the change that the stage makes to the stage series, for the rows that check it. It is compared
+		// with every stage series, so an observation under another provider, result, or protocol fails the row. A row
+		// that runs on Windows is checked there only with checkMetricsOnWindows, because the stage of a
+		// Microsoft.FileShares volume fails at the hook there, before it mounts.
+		wantMetrics           *stageMetrics
+		checkMetricsOnWindows bool
 		// fileShare and fileShareErr are what the node gets when it reads the file share of mfsVolumeID, for the rows
 		// with neither server nor shareName. A row with neither field has no client for file shares, so a read fails
 		// the test.
@@ -1514,6 +1520,7 @@ func TestNodeStageVolume(t *testing.T) {
 				VolumeContext:    volContextNfs,
 				Secrets:          secrets},
 			skipOnWindows: true,
+			wantMetrics:   &stageMetrics{provider: storageProviderLabel, success: true, mounts: []string{"cifs"}},
 			flakyWindowsErrorMessage: fmt.Sprintf("volume(vol_1##) mount %s on %v failed with "+
 				"smb mapping failed with error: rpc error: code = Unknown desc = NewSmbGlobalMapping failed.",
 				errorSource, sourceTest),
@@ -1544,6 +1551,7 @@ func TestNodeStageVolume(t *testing.T) {
 					"StorageAccount": "fs-abc",
 				}},
 			skipOnWindows: true,
+			wantMetrics:   &stageMetrics{provider: fileSharesProviderLabel, success: true, mounts: []string{"nfs"}},
 			expectedErr:   testutil.TestError{},
 		},
 		// The rows below, up to the one for the option off, run with the Microsoft.FileShares option on. On Windows the
@@ -1560,6 +1568,7 @@ func TestNodeStageVolume(t *testing.T) {
 			enableMFS:         true,
 			shouldEnableProxy: true,
 			setup:             startFakeProxy,
+			wantMetrics:       &stageMetrics{provider: fileSharesProviderLabel, success: true, mounts: []string{"aznfs"}},
 			expectedErr:       testutil.TestError{WindowsError: errMFSWindows},
 		},
 		// A node that runs with --allow-empty-cloud-config has no environment and no client factory. A static volume with
@@ -1576,6 +1585,7 @@ func TestNodeStageVolume(t *testing.T) {
 			emptyCloudConfig:  true,
 			shouldEnableProxy: true,
 			setup:             startFakeProxy,
+			wantMetrics:       &stageMetrics{provider: fileSharesProviderLabel, success: true, mounts: []string{"aznfs"}},
 			expectedErr:       testutil.TestError{WindowsError: errMFSWindows},
 		},
 		{
@@ -1628,6 +1638,8 @@ func TestNodeStageVolume(t *testing.T) {
 			req: &csi.NodeStageVolumeRequest{VolumeId: mfsVolumeID, StagingTargetPath: sourceTest,
 				VolumeCapability: &stdVolCap,
 				VolumeContext:    map[string]string{clientIDField: "test_clientid"}},
+			wantMetrics:           &stageMetrics{provider: fileSharesProviderLabel, success: false},
+			checkMetricsOnWindows: true,
 			expectedErr: testutil.TestError{
 				DefaultError: errMFSVolumeID,
 				WindowsError: errMFSVolumeID,
@@ -1671,6 +1683,7 @@ func TestNodeStageVolume(t *testing.T) {
 			skipOnWindows:           true,
 			shouldEnableProxy:       true,
 			enableAZNFSForNFSMounts: true,
+			wantMetrics:             &stageMetrics{provider: storageProviderLabel, success: true, mounts: []string{"aznfs"}},
 			expectedErr:             testutil.TestError{},
 			setup: func() {
 				listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -1756,6 +1769,7 @@ func TestNodeStageVolume(t *testing.T) {
 				VolumeContext:    volContextFsType,
 				Secrets:          secrets},
 			skipOnWindows: true,
+			wantMetrics:   &stageMetrics{provider: storageProviderLabel, success: true, mounts: []string{"cifs", "disk"}},
 			execScripts: []ExecArgs{
 				{"blkid", []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", testDiskPath}, "", nil},
 				{"mkfs.ext4", []string{"-F", "-m0", testDiskPath}, "", nil},
@@ -1763,6 +1777,28 @@ func TestNodeStageVolume(t *testing.T) {
 			flakyWindowsErrorMessage: fmt.Sprintf("volume(vol_1##) mount %s on %v failed with "+
 				"smb mapping failed with error: rpc error: code = Unknown desc = NewSmbGlobalMapping failed.",
 				errorSource, proxyMountPath),
+			expectedErr: testutil.TestError{},
+		},
+		// A volume with the keys of a classic mount takes the classic stage code, so the mount of its disk counts under
+		// the provider of the handle too, as the mount of its file share does.
+		{
+			desc: "[Success] Microsoft.FileShares volume ID with the keys of a classic mount and a disk, counts both mounts",
+			req: &csi.NodeStageVolumeRequest{VolumeId: mfsVolumeID, StagingTargetPath: sourceTest,
+				VolumeCapability: &stdVolCap,
+				VolumeContext: map[string]string{
+					fsTypeField:         "ext4",
+					diskNameField:       "test_disk.vhd",
+					shareNameField:      "test_sharename",
+					serverNameField:     "test_servername",
+					storageAccountField: "fs-abc",
+				},
+				Secrets: secrets},
+			skipOnWindows: true,
+			wantMetrics:   &stageMetrics{provider: fileSharesProviderLabel, success: true, mounts: []string{"cifs", "disk"}},
+			execScripts: []ExecArgs{
+				{"blkid", []string{"-p", "-s", "TYPE", "-s", "PTTYPE", "-o", "export", testDiskPath}, "", nil},
+				{"mkfs.ext4", []string{"-F", "-m0", testDiskPath}, "", nil},
+			},
 			expectedErr: testutil.TestError{},
 		},
 		{
@@ -2036,7 +2072,15 @@ func TestNodeStageVolume(t *testing.T) {
 			d.cloud = &storage.AccountRepo{}
 		}
 
+		checkMetrics := test.wantMetrics != nil && (runtime.GOOS != "windows" || test.checkMetricsOnWindows)
+		var seriesBefore map[string]float64
+		if checkMetrics {
+			seriesBefore = stageSeries()
+		}
 		_, err = d.NodeStageVolume(context.Background(), test.req)
+		if checkMetrics {
+			assert.Equal(t, test.wantMetrics.series(), stageSeriesDelta(seriesBefore, stageSeries()), "test case: %s", test.desc)
+		}
 		if test.expectedProxySource != "" && runtime.GOOS != "windows" {
 			assert.Equal(t, test.expectedProxySource, fakeProxy.getLastSource(), "test case: %s", test.desc)
 		}
