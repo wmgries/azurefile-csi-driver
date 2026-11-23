@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 
@@ -32,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/kubernetes/test/e2e/framework"
+	"k8s.io/utils/ptr"
 
 	"sigs.k8s.io/azurefile-csi-driver/pkg/azurefile"
 	volumehelper "sigs.k8s.io/azurefile-csi-driver/pkg/util"
@@ -47,6 +49,9 @@ type DynamicallyProvisionedResizeVolumeTest struct {
 	CSIDriver              driver.DynamicPVTestDriver
 	Pods                   []PodDetails
 	StorageClassParameters map[string]string
+	// AzureClient is set for a Microsoft.FileShares volume. The test then reads the file share through ARM before and
+	// after the resize, and polls where the classic path sleeps. The classic path creates its own client.
+	AzureClient *azure.Client
 }
 
 var secretNameFormatRE = regexp.MustCompile(`azure-storage-account-(.+)-secret`)
@@ -79,6 +84,23 @@ func (t *DynamicallyProvisionedResizeVolumeTest) Run(ctx context.Context, client
 		}
 
 		originalSize := pvc.Spec.Resources.Requests["storage"]
+
+		var mfsHandle string
+		var mfsBefore *armfileshares.FileShare
+		if t.AzureClient != nil {
+			handles := tpod.CSIVolumeHandles(ctx)
+			gomega.Expect(handles).To(gomega.HaveLen(1))
+			mfsHandle = handles[0]
+			mfsBefore, err = t.AzureClient.GetMFSFileShare(ctx, mfsHandle)
+			framework.ExpectNoError(err, "while reading the file share before the resize")
+			// The checks after the resize compare with these values, so they must be there, and the file share must have
+			// the original size: a file share that already has the new size would pass the check of the new size.
+			gomega.Expect(mfsBefore.Properties).NotTo(gomega.BeNil())
+			gomega.Expect(mfsBefore.Properties.ProvisionedStorageGiB).To(gomega.HaveValue(gomega.BeEquivalentTo(originalSize.Value() / volumehelper.GiBToBytes(1))))
+			gomega.Expect(mfsBefore.Properties.ProvisionedIOPerSec).NotTo(gomega.BeNil())
+			gomega.Expect(mfsBefore.Properties.ProvisionedThroughputMiBPerSec).NotTo(gomega.BeNil())
+		}
+
 		delta := resource.Quantity{}
 		delta.Set(volumehelper.GiBToBytes(1))
 		originalSize.Add(delta)
@@ -91,8 +113,12 @@ func (t *DynamicallyProvisionedResizeVolumeTest) Run(ctx context.Context, client
 		}
 		updatedSize := updatedPvc.Spec.Resources.Requests["storage"]
 
-		ginkgo.By("sleep 30s waiting for resize complete")
-		time.Sleep(30 * time.Second)
+		if t.AzureClient != nil {
+			t.waitForMFSResize(ctx, client, mfsHandle, mfsBefore, updatedPvc.Spec.VolumeName, updatedSize)
+		} else {
+			ginkgo.By("sleep 30s waiting for resize complete")
+			time.Sleep(30 * time.Second)
+		}
 
 		ginkgo.By("checking the resizing result")
 		newPvc, err := client.CoreV1().PersistentVolumeClaims(namespace.Name).Get(ctx, tpod.pod.Spec.Volumes[0].VolumeSource.PersistentVolumeClaim.ClaimName, metav1.GetOptions{})
@@ -102,6 +128,10 @@ func (t *DynamicallyProvisionedResizeVolumeTest) Run(ctx context.Context, client
 		newSize := newPvc.Spec.Resources.Requests["storage"]
 		if !newSize.Equal(updatedSize) {
 			framework.Failf("newSize(%+v) is not equal to updatedSize(%+v)", newSize, updatedSize)
+		}
+
+		if t.AzureClient != nil {
+			continue
 		}
 
 		ginkgo.By("checking the resizing PV result")
@@ -145,5 +175,47 @@ func (t *DynamicallyProvisionedResizeVolumeTest) Run(ctx context.Context, client
 		if !(newSize.String() == newfileSize) {
 			framework.Failf("newPVCSize(%+v) is not equal to new azurefileSize(%+v)", newSize.String(), newfileSize)
 		}
+	}
+}
+
+// waitForMFSResize waits until ARM and the persistent volume show the new size of a file share of Microsoft.FileShares.
+// It then checks that the resize changed only the size: the IOPS and the throughput are the ones from before the
+// resize, and the redundancy is the one that the StorageClass set (a mount works with either redundancy, so only
+// ARM shows that the parameter reached the service).
+func (t *DynamicallyProvisionedResizeVolumeTest) waitForMFSResize(ctx context.Context, client clientset.Interface, handle string, before *armfileshares.FileShare, pvName string, newSize resource.Quantity) {
+	expectedGiB := newSize.Value() / volumehelper.GiBToBytes(1)
+	ginkgo.By(fmt.Sprintf("waiting for the file share and the persistent volume to show %d GiB", expectedGiB))
+
+	// The handle names the file share that the driver created. It must be the one that the StorageClass asked for.
+	id, err := azurefile.GetMFSFileShareInfo(handle)
+	framework.ExpectNoError(err)
+	if want := t.StorageClassParameters["subscriptionID"]; want != "" {
+		gomega.Expect(strings.EqualFold(id.SubscriptionID, want)).To(gomega.BeTrue(), "the file share is in subscription %s, the StorageClass sets %s", id.SubscriptionID, want)
+	}
+	if want := t.StorageClassParameters["resourceGroup"]; want != "" {
+		gomega.Expect(strings.EqualFold(id.ResourceGroup, want)).To(gomega.BeTrue(), "the file share is in resource group %s, the StorageClass sets %s", id.ResourceGroup, want)
+	}
+
+	var share *armfileshares.FileShare
+	gomega.Eventually(func(g gomega.Gomega) {
+		getCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		var err error
+		share, err = t.AzureClient.GetMFSFileShare(getCtx, handle)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(share.Properties).NotTo(gomega.BeNil())
+		g.Expect(ptr.Deref(share.Properties.ProvisionedStorageGiB, 0)).To(gomega.BeEquivalentTo(expectedGiB))
+
+		pv, err := client.CoreV1().PersistentVolumes().Get(getCtx, pvName, metav1.GetOptions{})
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		capacity := pv.Spec.Capacity[v1.ResourceStorage]
+		g.Expect(capacity.Cmp(newSize)).To(gomega.Equal(0))
+	}).WithContext(ctx).WithTimeout(5 * time.Minute).WithPolling(10 * time.Second).Should(gomega.Succeed())
+
+	gomega.Expect(share.Properties.ProvisionedIOPerSec).To(gomega.HaveValue(gomega.Equal(*before.Properties.ProvisionedIOPerSec)), "the resize changed the IOPS")
+	gomega.Expect(share.Properties.ProvisionedThroughputMiBPerSec).To(gomega.HaveValue(gomega.Equal(*before.Properties.ProvisionedThroughputMiBPerSec)), "the resize changed the throughput")
+	if want := t.StorageClassParameters["redundancy"]; want != "" {
+		gomega.Expect(strings.EqualFold(string(ptr.Deref(share.Properties.Redundancy, "")), want)).To(gomega.BeTrue(),
+			"redundancy of the file share is %q, the StorageClass sets %q", ptr.Deref(share.Properties.Redundancy, ""), want)
 	}
 }

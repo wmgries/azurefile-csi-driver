@@ -35,3 +35,15 @@ export AZURE_CLIENT_SECRET=
 export AZURE_RESOURCE_GROUP=
 export AZURE_LOCATION=
 ```
+
+### Run the Microsoft.FileShares e2e tests
+```console
+# Run the Microsoft.FileShares tests, and turn on the driver support in the Helm install
+export TEST_MFS="true"
+make e2e-test
+```
+ - The Microsoft.FileShares tests (`[mfs]`) are skipped unless `TEST_MFS` is set. With `TEST_MFS`, `make e2e-bootstrap` installs the driver with `--set feature.enableMicrosoftFileShares=true`.
+ - Use a region that has Microsoft.FileShares, with the `Microsoft.FileShares` and `Microsoft.Storage` resource providers registered in the subscription. The resize test sets `redundancy: Zone` in a region with zone-redundant file shares of Microsoft.FileShares (`mfsZRSRegions` in `suite_test.go`), and `Local` in any other region. Set `MFS_REDUNDANCY` to `Zone` or `Local` to set it yourself, for example for a region that the list does not have yet.
+ - The identity of the driver can manage file shares in the resource group of the cluster and in `AZURE_RESOURCE_GROUP`.
+ - The tests read the file shares through ARM, with the credentials of the environment variables above.
+ - The static test mounts a file share with a volume handle only, so the node reads the file share with its own identity, which is the kubelet identity on AKS. That identity needs read access (`Microsoft.FileShares/fileShares/read`, for example the Reader role) on the file share or its resource group, or the pod does not start. See [permissions](../../docs/driver-parameters.md#permissions).

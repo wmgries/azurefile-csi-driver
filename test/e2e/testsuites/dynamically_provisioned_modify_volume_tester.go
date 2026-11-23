@@ -41,6 +41,9 @@ type DynamicallyProvisionedModifyVolumeTest struct {
 	Pods                   []PodDetails
 	StorageClassParameters map[string]string
 	VolumeAttributesClass  *storagev1.VolumeAttributesClass
+	// AfterModified is optional. It runs when the modification of the claim is complete, before the pod and the claim
+	// are deleted, with the CSI volume handles of the claims of the pod.
+	AfterModified func(ctx context.Context, volumeHandles []string)
 }
 
 func (t *DynamicallyProvisionedModifyVolumeTest) Run(ctx context.Context, cs clientset.Interface, ns *v1.Namespace) {
@@ -94,5 +97,9 @@ func (t *DynamicallyProvisionedModifyVolumeTest) Run(ctx context.Context, cs cli
 			return currentVAC == createdVAC.Name && pvc.Status.ModifyVolumeStatus == nil
 		}, 5*time.Minute, 15*time.Second).Should(gomega.BeTrue(),
 			"volume modification did not complete")
+
+		if t.AfterModified != nil {
+			t.AfterModified(ctx, tpod.CSIVolumeHandles(ctx))
+		}
 	}
 }

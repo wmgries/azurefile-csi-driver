@@ -31,6 +31,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/cloud"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/google/uuid"
 	"github.com/onsi/ginkgo/v2"
@@ -62,6 +64,8 @@ const (
 	reportDirEnv           = "ARTIFACTS"
 	testMigrationEnvVar    = "TEST_MIGRATION"
 	testWindowsEnvVar      = "TEST_WINDOWS"
+	testMFSEnvVar          = "TEST_MFS"
+	mfsRedundancyEnvVar    = "MFS_REDUNDANCY"
 	testWinServerVerEnvVar = "WINDOWS_SERVER_VERSION"
 	defaultReportDir       = "/workspace/_artifacts"
 	inTreeStorageClass     = "kubernetes.io/azure-file"
@@ -72,6 +76,7 @@ var (
 	isUsingInTreeVolumePlugin      = (os.Getenv(driver.AzureDriverNameVar) == inTreeStorageClass || os.Getenv("runInTreeVolumeTestsOnly") != "")
 	isTestingMigration             = os.Getenv(testMigrationEnvVar) != ""
 	isWindowsCluster               = os.Getenv(testWindowsEnvVar) != ""
+	isTestingMFS                   = os.Getenv(testMFSEnvVar) != ""
 	isCapzTest                     = os.Getenv("NODE_MACHINE_TYPE") != ""
 	winServerVer                   = os.Getenv(testWinServerVerEnvVar)
 	bringKeyStorageClassParameters = map[string]string{
@@ -106,6 +111,7 @@ var _ = ginkgo.BeforeSuite(func(ctx ginkgo.SpecContext) {
 	log.Println(driver.AzureDriverNameVar, os.Getenv(driver.AzureDriverNameVar), fmt.Sprintf("%v", isUsingInTreeVolumePlugin))
 	log.Println(testMigrationEnvVar, os.Getenv(testMigrationEnvVar), fmt.Sprintf("%v", isTestingMigration))
 	log.Println(testWindowsEnvVar, os.Getenv(testWindowsEnvVar), fmt.Sprintf("%v", isWindowsCluster))
+	log.Println(testMFSEnvVar, os.Getenv(testMFSEnvVar), fmt.Sprintf("%v", isTestingMFS))
 	log.Println(testWinServerVerEnvVar, os.Getenv(testWinServerVerEnvVar), fmt.Sprintf("%v", winServerVer))
 
 	// k8s.io/kubernetes/test/e2e/framework requires env KUBECONFIG to be set
@@ -397,6 +403,64 @@ func skipIfUsingInTreeVolumePlugin() {
 		log.Println("test case is only available for CSI drivers")
 		ginkgo.Skip("test case is only available for CSI drivers")
 	}
+}
+
+// skipIfNotTestingMFS skips a Microsoft.FileShares test unless TEST_MFS is set. Set it only on a cluster whose driver
+// has the Microsoft.FileShares support turned on, in a region that has Microsoft.FileShares.
+func skipIfNotTestingMFS() {
+	if !isTestingMFS {
+		ginkgo.Skip("test case needs " + testMFSEnvVar + " to be set")
+	}
+}
+
+// mfsZRSRegions are the regions where a file share of Microsoft.FileShares can have redundancy Zone. Other regions
+// reject it with InvalidArgument. The list is from the SSD redundancy page of Azure Files on Microsoft Learn.
+var mfsZRSRegions = []string{
+	"australiaeast", "brazilsouth", "canadacentral", "centralindia", "eastasia", "eastus", "francecentral",
+	"germanywestcentral", "israelcentral", "italynorth", "japaneast", "japanwest", "koreacentral", "northeurope",
+	"norwayeast", "polandcentral", "southafricanorth", "southcentralus", "southeastasia", "swedencentral", "uaenorth",
+	"uksouth", "westeurope", "westus",
+}
+
+// mfsRedundancy returns the redundancy that a Microsoft.FileShares test sets. MFS_REDUNDANCY sets it, for a region that
+// the list below does not have yet. Otherwise it is Zone where the region of the tests has zone-redundant file shares,
+// and Local everywhere else.
+func mfsRedundancy() string {
+	if value := os.Getenv(mfsRedundancyEnvVar); value != "" {
+		return value
+	}
+	if slices.Contains(mfsZRSRegions, strings.ToLower(suiteCreds.Location)) {
+		return "Zone"
+	}
+	return "Local"
+}
+
+// mfsGetTimeout is the deadline of one GET of a file share in a poll. Gomega polls in one goroutine, so a GET without a
+// deadline could outlast the timeout of the poll.
+const mfsGetTimeout = 30 * time.Second
+
+// eventuallyMFSFileShare polls the file share that a volume handle names until check passes.
+func eventuallyMFSFileShare(ctx context.Context, handle string, check func(g gomega.Gomega, share *armfileshares.FileShare)) {
+	gomega.Eventually(func(g gomega.Gomega) {
+		getCtx, cancel := context.WithTimeout(ctx, mfsGetTimeout)
+		defer cancel()
+		share, err := suiteAzureClient.GetMFSFileShare(getCtx, handle)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(share.Properties).NotTo(gomega.BeNil())
+		check(g, share)
+	}).WithContext(ctx).WithTimeout(2 * time.Minute).WithPolling(10 * time.Second).Should(gomega.Succeed())
+}
+
+// eventuallyMFSFileShareDeleted waits until a GET of the file share that a volume handle names returns ResourceNotFound.
+// Any other result, such as a file share that is still there or a request that fails, is polled again, and the last one
+// is in the failure message.
+func eventuallyMFSFileShareDeleted(ctx context.Context, handle string) {
+	gomega.Eventually(func(g gomega.Gomega) {
+		getCtx, cancel := context.WithTimeout(ctx, mfsGetTimeout)
+		defer cancel()
+		_, err := suiteAzureClient.GetMFSFileShare(getCtx, handle)
+		g.Expect(azure.IsNotFound(err)).To(gomega.BeTrue(), "the GET of %s returned %v", handle, err)
+	}).WithContext(ctx).WithTimeout(5 * time.Minute).WithPolling(10 * time.Second).Should(gomega.Succeed())
 }
 
 func skipIfTestingInMigrationCluster() {

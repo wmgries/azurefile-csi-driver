@@ -36,6 +36,9 @@ endif
 ifdef EXTERNAL_E2E_TEST_NFS
 E2E_HELM_OPTIONS += --set feature.enableVolumeMountGroup=false --set feature.fsGroupPolicy=File
 endif
+ifdef TEST_MFS # turn on the Microsoft.FileShares support of the driver
+E2E_HELM_OPTIONS += --set feature.enableMicrosoftFileShares=true
+endif
 GINKGO_FLAGS = -ginkgo.v --ginkgo.timeout=180m
 GO111MODULE = on
 GOPATH ?= $(shell go env GOPATH)
@@ -78,7 +81,7 @@ verify: unit-test
 
 .PHONY: unit-test
 unit-test:
-	go test -v -race $(UNIT_TEST_ARGS) ./pkg/... ./test/utils/credentials -timeout=30m
+	go test -v -race $(UNIT_TEST_ARGS) ./pkg/... ./test/utils/credentials ./test/utils/azure -timeout=30m
 
 .PHONY: sanity-test
 sanity-test: azurefile

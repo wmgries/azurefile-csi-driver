@@ -716,6 +716,24 @@ func (t *TestPod) WaitForRunning(ctx context.Context) {
 	framework.ExpectNoError(err)
 }
 
+// CSIVolumeHandles returns the CSI volume handles of the persistent volumes that the claims of the pod are bound to.
+func (t *TestPod) CSIVolumeHandles(ctx context.Context) []string {
+	var handles []string
+	for _, volume := range t.pod.Spec.Volumes {
+		if volume.PersistentVolumeClaim == nil {
+			continue
+		}
+		pvc, err := t.client.CoreV1().PersistentVolumeClaims(t.namespace.Name).Get(ctx, volume.PersistentVolumeClaim.ClaimName, metav1.GetOptions{})
+		framework.ExpectNoError(err)
+		pv, err := t.client.CoreV1().PersistentVolumes().Get(ctx, pvc.Spec.VolumeName, metav1.GetOptions{})
+		framework.ExpectNoError(err)
+		if pv.Spec.CSI != nil {
+			handles = append(handles, pv.Spec.CSI.VolumeHandle)
+		}
+	}
+	return handles
+}
+
 func (t *TestPod) WaitForFailedMountError(ctx context.Context) {
 	err := e2eevents.WaitTimeoutForEvent(
 		ctx,

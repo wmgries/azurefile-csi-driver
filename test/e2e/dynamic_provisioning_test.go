@@ -17,10 +17,12 @@ limitations under the License.
 package e2e
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -29,6 +31,7 @@ import (
 
 	azurefile "sigs.k8s.io/azurefile-csi-driver/pkg/azurefile"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	v1 "k8s.io/api/core/v1"
@@ -2047,6 +2050,140 @@ var _ = ginkgo.Describe("Dynamic Provisioning", func() {
 		test.Run(ctx, cs, defaultNS2)
 	})
 
+	ginkgo.It("should create a Microsoft.FileShares volume on demand with the defaults, require encryption in transit, and delete the file share [file.csi.azure.com] [mfs]", func(ctx ginkgo.SpecContext) {
+		skipIfNotTestingMFS()
+		skipIfUsingInTreeVolumePlugin()
+		skipIfTestingInWindowsCluster()
+
+		// The source of the mount is the local address of azurefile-proxy, which tunnels the traffic with TLS. A mount
+		// without the proxy has the host name of the file share as its source.
+		pods := []testsuites.PodDetails{
+			{
+				Cmd: `echo 'hello world' > /mnt/test-1/data && grep 'hello world' /mnt/test-1/data && grep -qE '^127\.0\.0\.1:/[^ ]+ /mnt/test-1 nfs4 ' /proc/mounts`,
+				Volumes: []testsuites.VolumeDetails{
+					{
+						ClaimSize: "100Gi",
+						VolumeMount: testsuites.VolumeMountDetails{
+							NameGenerate:      "test-volume-",
+							MountPathGenerate: "/mnt/test-",
+						},
+					},
+				},
+			},
+		}
+		var handles []string
+		test := testsuites.DynamicallyProvisionedCmdVolumeTest{
+			CSIDriver:              testDriver,
+			Pods:                   pods,
+			StorageClassParameters: map[string]string{"resourceProvider": "Microsoft.FileShares"},
+			AfterPodSucceeded: func(ctx context.Context, volumeHandles []string) {
+				handles = volumeHandles
+				gomega.Expect(handles).To(gomega.HaveLen(1))
+
+				// The default of encryptInTransit is true. The file share then requires TLS, and the service refuses a
+				// mount without it ("access denied by server"), so the pod that wrote to it used TLS.
+				eventuallyMFSFileShare(ctx, handles[0], func(g gomega.Gomega, share *armfileshares.FileShare) {
+					props := share.Properties
+					g.Expect(props.MediaTier).To(gomega.HaveValue(gomega.Equal(armfileshares.MediaTierSSD)))
+					g.Expect(props.Redundancy).To(gomega.HaveValue(gomega.Equal(armfileshares.RedundancyLocal)))
+					g.Expect(props.Protocol).To(gomega.HaveValue(gomega.Equal(armfileshares.ProtocolNFS)))
+					g.Expect(props.ProvisionedStorageGiB).To(gomega.HaveValue(gomega.BeEquivalentTo(100)))
+					g.Expect(props.NfsProtocolProperties).NotTo(gomega.BeNil())
+					g.Expect(props.NfsProtocolProperties.EncryptionInTransitRequired).To(gomega.HaveValue(gomega.Equal(armfileshares.EncryptionInTransitRequiredEnabled)))
+				})
+			},
+		}
+		test.Run(ctx, cs, ns)
+
+		// Run deleted the claim and waited for the persistent volume, so DeleteVolume has returned.
+		eventuallyMFSFileShareDeleted(ctx, handles[0])
+	})
+
+	ginkgo.It("should create a Microsoft.FileShares volume on demand with a given redundancy and resource group, and resize it [file.csi.azure.com] [mfs]", func(ctx ginkgo.SpecContext) {
+		skipIfNotTestingMFS()
+		skipIfUsingInTreeVolumePlugin()
+		skipIfTestingInWindowsCluster()
+
+		pods := []testsuites.PodDetails{
+			{
+				Cmd: "echo 'hello world' > /mnt/test-1/data && grep 'hello world' /mnt/test-1/data",
+				Volumes: []testsuites.VolumeDetails{
+					{
+						ClaimSize: "100Gi",
+						VolumeMount: testsuites.VolumeMountDetails{
+							NameGenerate:      "test-volume-",
+							MountPathGenerate: "/mnt/test-",
+						},
+					},
+				},
+			},
+		}
+		// A mount works with either redundancy, so only the GET of the file share through ARM shows that the parameter
+		// reached the service. Zone needs a region with zone-redundant file shares.
+		redundancy := mfsRedundancy()
+		log.Printf("the test sets redundancy %s in region %s", redundancy, suiteCreds.Location)
+		test := testsuites.DynamicallyProvisionedResizeVolumeTest{
+			CSIDriver: testDriver,
+			Pods:      pods,
+			StorageClassParameters: map[string]string{
+				"resourceProvider": "Microsoft.FileShares",
+				"redundancy":       redundancy,
+				"subscriptionID":   suiteCreds.SubscriptionID,
+				"resourceGroup":    suiteCreds.ResourceGroup,
+			},
+			AzureClient: suiteAzureClient,
+		}
+		test.Run(ctx, cs, ns)
+	})
+
+	ginkgo.It("should create a Microsoft.FileShares volume and modify its IOPS and bandwidth via VolumeAttributesClass [file.csi.azure.com] [mfs]", func(ctx ginkgo.SpecContext) {
+		skipIfNotTestingMFS()
+		skipIfUsingInTreeVolumePlugin()
+		skipIfTestingInWindowsCluster()
+
+		reclaimPolicy := v1.PersistentVolumeReclaimDelete
+		pods := []testsuites.PodDetails{
+			{
+				Cmd: "echo 'hello world' > /mnt/test-1/data && grep 'hello world' /mnt/test-1/data && while true; do sleep 3600; done",
+				Volumes: []testsuites.VolumeDetails{
+					{
+						ClaimSize:     "100Gi",
+						ReclaimPolicy: &reclaimPolicy,
+						VolumeMount: testsuites.VolumeMountDetails{
+							NameGenerate:      "test-volume-",
+							MountPathGenerate: "/mnt/test-",
+						},
+					},
+				},
+			},
+		}
+		vac := testDriver.GetVolumeAttributesClass(ns.Name)
+		wantIOPS, err := strconv.Atoi(vac.Parameters["provisionedIOPS"])
+		framework.ExpectNoError(err)
+		wantBandwidth, err := strconv.Atoi(vac.Parameters["provisionedBandwidth"])
+		framework.ExpectNoError(err)
+		modifiedChecked := false
+		test := testsuites.DynamicallyProvisionedModifyVolumeTest{
+			CSIDriver:              testDriver,
+			Pods:                   pods,
+			StorageClassParameters: map[string]string{"resourceProvider": "Microsoft.FileShares"},
+			VolumeAttributesClass:  vac,
+			AfterModified: func(ctx context.Context, volumeHandles []string) {
+				modifiedChecked = true
+				gomega.Expect(volumeHandles).To(gomega.HaveLen(1))
+				// The class raises both values of a 100 GiB file share, so the modification does not wait for the time
+				// of an allowed decrease. The driver sends no size with it, so the size stays.
+				eventuallyMFSFileShare(ctx, volumeHandles[0], func(g gomega.Gomega, share *armfileshares.FileShare) {
+					props := share.Properties
+					g.Expect(props.ProvisionedIOPerSec).To(gomega.HaveValue(gomega.BeEquivalentTo(wantIOPS)))
+					g.Expect(props.ProvisionedThroughputMiBPerSec).To(gomega.HaveValue(gomega.BeEquivalentTo(wantBandwidth)))
+					g.Expect(props.ProvisionedStorageGiB).To(gomega.HaveValue(gomega.BeEquivalentTo(100)))
+				})
+			},
+		}
+		test.Run(ctx, cs, ns)
+		gomega.Expect(modifiedChecked).To(gomega.BeTrue(), "the tester did not call AfterModified, so nothing was checked")
+	})
 })
 
 func restClient(group string, version string) (restclientset.Interface, error) {

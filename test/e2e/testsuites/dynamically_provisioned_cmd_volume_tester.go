@@ -37,6 +37,9 @@ type DynamicallyProvisionedCmdVolumeTest struct {
 	Pods                   []PodDetails
 	StorageClassParameters map[string]string
 	ServiceAccountName     string
+	// AfterPodSucceeded is optional. It runs when the command of a pod has exited with 0, before the pod and the
+	// claims are deleted, with the CSI volume handles of the claims of the pod.
+	AfterPodSucceeded func(ctx context.Context, volumeHandles []string)
 }
 
 func (t *DynamicallyProvisionedCmdVolumeTest) Run(ctx context.Context, client clientset.Interface, namespace *v1.Namespace) {
@@ -62,5 +65,9 @@ func (t *DynamicallyProvisionedCmdVolumeTest) Run(ctx context.Context, client cl
 			ginkgo.By(fmt.Sprintf("hit error(%v) in first run, give another try", err))
 		}
 		tpod.WaitForSuccess(ctx)
+
+		if t.AfterPodSucceeded != nil {
+			t.AfterPodSucceeded(ctx, tpod.CSIVolumeHandles(ctx))
+		}
 	}
 }

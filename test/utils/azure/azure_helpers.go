@@ -30,6 +30,7 @@ import (
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	armauthorization "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/authorization/armauthorization/v2"
 	armcompute "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
 	armmsi "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/msi/armmsi"
 	resources "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/resources/armresources"
 	storage "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/storage/armstorage/v2"
@@ -43,6 +44,7 @@ import (
 
 type Client struct {
 	subscriptionID   string
+	factory          azclient.ClientFactory
 	groupsClient     resourcegroupclient.Interface
 	accountsClient   accountclient.Interface
 	filesharesClient fileshareclient.Interface
@@ -108,6 +110,7 @@ func GetAzureClient(cloud, subscriptionID, clientID, tenantID, clientSecret, aad
 
 	return &Client{
 		subscriptionID:   subscriptionID,
+		factory:          factory,
 		groupsClient:     factory.GetResourceGroupClient(),
 		accountsClient:   factory.GetAccountClient(),
 		filesharesClient: factory.GetFileShareClient(),
@@ -120,6 +123,28 @@ func GetAzureClient(cloud, subscriptionID, clientID, tenantID, clientSecret, aad
 
 func (az *Client) GetAzureFilesClient() (fileshareclient.Interface, error) {
 	return az.filesharesClient, nil
+}
+
+// GetMFSFileShare reads the file share that a volume handle names, with a GET through ARM. The
+// subscription, the resource group, and the name come from the handle, so the file share can be in any resource group.
+func (az *Client) GetMFSFileShare(ctx context.Context, volumeHandle string) (*armfileshares.FileShare, error) {
+	id, err := azurefile.GetMFSFileShareInfo(volumeHandle)
+	if err != nil {
+		return nil, err
+	}
+	client, err := az.factory.GetFileSharesRPClientForSub(id.SubscriptionID)
+	if err != nil {
+		return nil, err
+	}
+	return client.Get(ctx, id.ResourceGroup, id.Name)
+}
+
+// IsNotFound reports whether err is the ARM response for a resource that does not exist: the status 404 with the code
+// ResourceNotFound. A missing resource group (ResourceGroupNotFound) is also a 404, but it does not show that a file
+// share was deleted.
+func IsNotFound(err error) bool {
+	var respErr *azcore.ResponseError
+	return errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound && respErr.ErrorCode == "ResourceNotFound"
 }
 
 func (az *Client) EnsureResourceGroup(ctx context.Context, name, location string, managedBy *string) (resourceGroup *resources.ResourceGroup, err error) {
