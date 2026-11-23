@@ -1,0 +1,3 @@
+resourceProvider: Microsoft.FileShares
+provisionedIOPS: "3000"
+provisionedBandwidth: "100"

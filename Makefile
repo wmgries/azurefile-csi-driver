@@ -82,7 +82,7 @@ unit-test:
 
 .PHONY: sanity-test
 sanity-test: azurefile
-	go test -v -timeout=30m ./test/sanity
+	go test -v -timeout=30m $(if $(TEST_MFS),-count=1) ./test/sanity
 
 .PHONY: e2e-test
 e2e-test:
