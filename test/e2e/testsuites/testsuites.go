@@ -149,6 +149,9 @@ type TestPersistentVolumeClaim struct {
 	requestedPersistentVolumeClaim *v1.PersistentVolumeClaim
 	dataSource                     *v1.TypedLocalObjectReference
 	AccessModes                    []v1.PersistentVolumeAccessMode
+	// volumeName binds the claim to one PV by name. A claim with no name binds to any PV that fits, also to one that
+	// another test made, and then the cleanup of this claim deletes that PV.
+	volumeName string
 }
 
 func NewTestPersistentVolumeClaim(c clientset.Interface, ns *v1.Namespace, claimSize string, volumeMode VolumeMode, sc *storagev1.StorageClass) *TestPersistentVolumeClaim {
@@ -193,6 +196,7 @@ func (t *TestPersistentVolumeClaim) Create(ctx context.Context) {
 		ginkgo.By("setting access modes")
 		t.requestedPersistentVolumeClaim.Spec.AccessModes = t.AccessModes
 	}
+	t.requestedPersistentVolumeClaim.Spec.VolumeName = t.volumeName
 	t.persistentVolumeClaim, err = t.client.CoreV1().PersistentVolumeClaims(t.namespace.Name).Create(ctx, t.requestedPersistentVolumeClaim, metav1.CreateOptions{})
 	framework.ExpectNoError(err)
 }
@@ -327,6 +331,62 @@ func (t *TestPersistentVolumeClaim) ReclaimPolicy() v1.PersistentVolumeReclaimPo
 
 func (t *TestPersistentVolumeClaim) WaitForPersistentVolumePhase(ctx context.Context, phase v1.PersistentVolumePhase) {
 	err := e2epv.WaitForPersistentVolumePhase(ctx, phase, t.client, t.persistentVolume.Name, 5*time.Second, 10*time.Minute)
+	framework.ExpectNoError(err)
+}
+
+// VolumeHandle returns the CSI volume handle of the PV that the claim is bound to.
+func (t *TestPersistentVolumeClaim) VolumeHandle() string {
+	return t.persistentVolume.Spec.CSI.VolumeHandle
+}
+
+// DeleteClaim deletes the claim and waits until it is gone. The claim must not be in use by a pod. Unlike Cleanup, it
+// does not wait for the PV, so a PV that cannot be deleted yet stays, as the caller expects.
+func (t *TestPersistentVolumeClaim) DeleteClaim(ctx context.Context) {
+	ginkgo.By(fmt.Sprintf("deleting PVC %q", t.persistentVolumeClaim.Name))
+	err := e2epv.DeletePersistentVolumeClaim(ctx, t.client, t.persistentVolumeClaim.Name, t.namespace.Name)
+	framework.ExpectNoError(err)
+	err = waitForPersistentVolumeClaimDeleted(ctx, t.client, t.namespace.Name, t.persistentVolumeClaim.Name, 5*time.Second, 5*time.Minute)
+	framework.ExpectNoError(err)
+}
+
+// RetainVolume sets the reclaim policy of the bound PV to Retain, so that deleting the claim and the PV keeps the backing
+// volume. The claim keeps the policy that it read when it was bound, so Cleanup still waits for the PV to be gone, and
+// finds it gone after the caller deleted it.
+func (t *TestPersistentVolumeClaim) RetainVolume(ctx context.Context) {
+	ginkgo.By(fmt.Sprintf("setting the reclaim policy of PV %q to Retain", t.persistentVolume.Name))
+	patch := []byte(`{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}`)
+	pv, err := t.client.CoreV1().PersistentVolumes().Patch(ctx, t.persistentVolume.Name, types.MergePatchType, patch, metav1.PatchOptions{})
+	framework.ExpectNoError(err)
+	gomega.Expect(pv.Spec.PersistentVolumeReclaimPolicy).To(gomega.Equal(v1.PersistentVolumeReclaimRetain))
+}
+
+// ExpectReleased fails unless the PV that the claim was bound to still exists with the same UID in the phase Released:
+// the claim is gone and nothing has deleted the PV.
+func (t *TestPersistentVolumeClaim) ExpectReleased(ctx context.Context) {
+	pv, err := t.client.CoreV1().PersistentVolumes().Get(ctx, t.persistentVolume.Name, metav1.GetOptions{})
+	framework.ExpectNoError(err, "PV %s", t.persistentVolume.Name)
+	gomega.Expect(pv.UID).To(gomega.Equal(t.persistentVolume.UID))
+	gomega.Expect(pv.Status.Phase).To(gomega.Equal(v1.VolumeReleased))
+}
+
+// WaitForPersistentVolumeDeleted waits for the PV to be deleted by Kubernetes. Unlike Cleanup, it does not remove the
+// finalizers of the PV, so a finalizer that nothing removes fails the wait.
+func (t *TestPersistentVolumeClaim) WaitForPersistentVolumeDeleted(ctx context.Context) {
+	ginkgo.By(fmt.Sprintf("waiting for PV %q to be deleted, without removing its finalizers", t.persistentVolume.Name))
+	err := e2epv.WaitForPersistentVolumeDeleted(ctx, t.client, t.persistentVolume.Name, 5*time.Second, 10*time.Minute)
+	framework.ExpectNoError(err)
+}
+
+// WaitForVolumeFailedDelete waits until the provisioner reports a failed delete of the PV with a message that has
+// messagePart. The events of a PV are in the namespace default, so the wait reads every namespace.
+func (t *TestPersistentVolumeClaim) WaitForVolumeFailedDelete(ctx context.Context, messagePart string) {
+	ginkgo.By(fmt.Sprintf("waiting for the event VolumeFailedDelete of PV %q with %q", t.persistentVolume.Name, messagePart))
+	selector := fields.Set{
+		"involvedObject.kind": "PersistentVolume",
+		"involvedObject.name": t.persistentVolume.Name,
+		"reason":              "VolumeFailedDelete",
+	}.AsSelector().String()
+	err := e2eevents.WaitTimeoutForEvent(ctx, t.client, metav1.NamespaceAll, selector, messagePart, pollLongTimeout)
 	framework.ExpectNoError(err)
 }
 
@@ -983,9 +1043,28 @@ func (t *TestVolumeSnapshotClass) ReadyToUse(ctx context.Context, snapshot *snap
 	framework.ExpectNoError(err)
 }
 
+// SnapshotHandle returns the snapshot handle of the VolumeSnapshotContent that a ready snapshot is bound to.
+func (t *TestVolumeSnapshotClass) SnapshotHandle(ctx context.Context, snapshot *snapshotv1.VolumeSnapshot) string {
+	snapshotClient := snapshotclientset.New(t.client).SnapshotV1()
+	vs, err := snapshotClient.VolumeSnapshots(t.namespace.Name).Get(ctx, snapshot.Name, metav1.GetOptions{})
+	framework.ExpectNoError(err)
+	gomega.Expect(vs.Status).NotTo(gomega.BeNil())
+	gomega.Expect(vs.Status.BoundVolumeSnapshotContentName).NotTo(gomega.BeNil(), "VolumeSnapshot %s has no content", snapshot.Name)
+	content, err := snapshotClient.VolumeSnapshotContents().Get(ctx, *vs.Status.BoundVolumeSnapshotContentName, metav1.GetOptions{})
+	framework.ExpectNoError(err)
+	gomega.Expect(content.Status).NotTo(gomega.BeNil())
+	gomega.Expect(content.Status.SnapshotHandle).NotTo(gomega.BeNil(), "VolumeSnapshotContent %s has no snapshot handle", content.Name)
+	return *content.Status.SnapshotHandle
+}
+
+// DeleteSnapshot deletes the VolumeSnapshot. A VolumeSnapshot that is already gone counts as deleted, so a test can delete
+// it early and keep the deferred delete.
 func (t *TestVolumeSnapshotClass) DeleteSnapshot(ctx context.Context, vs *snapshotv1.VolumeSnapshot) {
 	ginkgo.By("deleting a VolumeSnapshot " + vs.Name)
 	err := snapshotclientset.New(t.client).SnapshotV1().VolumeSnapshots(t.namespace.Name).Delete(ctx, vs.Name, metav1.DeleteOptions{})
+	if apierrs.IsNotFound(err) {
+		return
+	}
 	framework.ExpectNoError(err)
 }
 

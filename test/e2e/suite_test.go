@@ -451,16 +451,68 @@ func eventuallyMFSFileShare(ctx context.Context, handle string, check func(g gom
 	}).WithContext(ctx).WithTimeout(2 * time.Minute).WithPolling(10 * time.Second).Should(gomega.Succeed())
 }
 
-// eventuallyMFSFileShareDeleted waits until a GET of the file share that a volume handle names returns ResourceNotFound.
-// Any other result, such as a file share that is still there or a request that fails, is polled again, and the last one
-// is in the failure message.
-func eventuallyMFSFileShareDeleted(ctx context.Context, handle string) {
+// eventuallyMFSSnapshot polls the snapshot that a snapshot handle names until it can be read, and returns it. The
+// snapshot is ready in Kubernetes before ARM has to show it, so one read could miss it.
+func eventuallyMFSSnapshot(ctx context.Context, snapshotHandle string) *armfileshares.FileShareSnapshot {
+	var snapshot *armfileshares.FileShareSnapshot
 	gomega.Eventually(func(g gomega.Gomega) {
 		getCtx, cancel := context.WithTimeout(ctx, mfsGetTimeout)
 		defer cancel()
-		_, err := suiteAzureClient.GetMFSFileShare(getCtx, handle)
-		g.Expect(azure.IsNotFound(err)).To(gomega.BeTrue(), "the GET of %s returned %v", handle, err)
+		var err error
+		snapshot, err = suiteAzureClient.GetMFSSnapshot(getCtx, snapshotHandle)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+	}).WithContext(ctx).WithTimeout(2 * time.Minute).WithPolling(10 * time.Second).Should(gomega.Succeed())
+	return snapshot
+}
+
+// eventuallyPrivateEndpointSucceeded polls the private endpoint with the resource ID id until its provisioning state is
+// Succeeded.
+func eventuallyPrivateEndpointSucceeded(ctx context.Context, id string) {
+	gomega.Eventually(func(g gomega.Gomega) {
+		getCtx, cancel := context.WithTimeout(ctx, mfsGetTimeout)
+		defer cancel()
+		state, err := suiteAzureClient.GetPrivateEndpointState(getCtx, id)
+		g.Expect(err).NotTo(gomega.HaveOccurred())
+		g.Expect(state).To(gomega.Equal("Succeeded"))
+	}).WithContext(ctx).WithTimeout(2 * time.Minute).WithPolling(10 * time.Second).Should(gomega.Succeed())
+}
+
+// eventuallyNotFound waits until get returns an error for which isNotFound is true, for the resource with the ID id. Any
+// other result, such as a resource that is still there or a request that fails, is polled again, and the last one is in
+// the failure message.
+func eventuallyNotFound(ctx context.Context, id string, isNotFound func(error) bool, get func(ctx context.Context) error) {
+	gomega.Eventually(func(g gomega.Gomega) {
+		getCtx, cancel := context.WithTimeout(ctx, mfsGetTimeout)
+		defer cancel()
+		err := get(getCtx)
+		g.Expect(isNotFound(err)).To(gomega.BeTrue(), "the GET of %s returned %v", id, err)
 	}).WithContext(ctx).WithTimeout(5 * time.Minute).WithPolling(10 * time.Second).Should(gomega.Succeed())
+}
+
+// eventuallyMFSFileShareDeleted waits until a GET of the file share that a volume handle names returns ResourceNotFound.
+func eventuallyMFSFileShareDeleted(ctx context.Context, handle string) {
+	eventuallyNotFound(ctx, handle, azure.IsNotFound, func(ctx context.Context) error {
+		_, err := suiteAzureClient.GetMFSFileShare(ctx, handle)
+		return err
+	})
+}
+
+// eventuallyMFSSnapshotDeleted waits until a GET of the snapshot that a snapshot handle names returns 404. The code is
+// ParentResourceNotFound when the file share is also gone.
+func eventuallyMFSSnapshotDeleted(ctx context.Context, snapshotHandle string) {
+	eventuallyNotFound(ctx, snapshotHandle, azure.IsSnapshotNotFound, func(ctx context.Context) error {
+		_, err := suiteAzureClient.GetMFSSnapshot(ctx, snapshotHandle)
+		return err
+	})
+}
+
+// eventuallyPrivateEndpointDeleted waits until a GET of the private endpoint with the resource ID id returns
+// ResourceNotFound.
+func eventuallyPrivateEndpointDeleted(ctx context.Context, id string) {
+	eventuallyNotFound(ctx, id, azure.IsNotFound, func(ctx context.Context) error {
+		_, err := suiteAzureClient.GetPrivateEndpointState(ctx, id)
+		return err
+	})
 }
 
 func skipIfTestingInMigrationCluster() {

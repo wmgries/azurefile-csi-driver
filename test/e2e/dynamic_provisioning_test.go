@@ -28,6 +28,7 @@ import (
 
 	"sigs.k8s.io/azurefile-csi-driver/test/e2e/driver"
 	"sigs.k8s.io/azurefile-csi-driver/test/e2e/testsuites"
+	"sigs.k8s.io/azurefile-csi-driver/test/utils/azure"
 
 	azurefile "sigs.k8s.io/azurefile-csi-driver/pkg/azurefile"
 
@@ -43,6 +44,7 @@ import (
 	restclientset "k8s.io/client-go/rest"
 	"k8s.io/kubernetes/test/e2e/framework"
 	admissionapi "k8s.io/pod-security-admission/api"
+	"k8s.io/utils/ptr"
 )
 
 var _ = ginkgo.Describe("Dynamic Provisioning", func() {
@@ -2183,6 +2185,149 @@ var _ = ginkgo.Describe("Dynamic Provisioning", func() {
 		}
 		test.Run(ctx, cs, ns)
 		gomega.Expect(modifiedChecked).To(gomega.BeTrue(), "the tester did not call AfterModified, so nothing was checked")
+	})
+
+	ginkgo.It("should create a Microsoft.FileShares volume on demand with a private endpoint, and delete the private endpoint with the file share [file.csi.azure.com] [mfs]", func(ctx ginkgo.SpecContext) {
+		skipIfNotTestingMFS()
+		skipIfUsingInTreeVolumePlugin()
+		skipIfTestingInWindowsCluster()
+
+		pods := []testsuites.PodDetails{
+			{
+				Cmd: "echo 'hello world' > /mnt/test-1/data && grep 'hello world' /mnt/test-1/data",
+				Volumes: []testsuites.VolumeDetails{
+					{
+						ClaimSize: "100Gi",
+						VolumeMount: testsuites.VolumeMountDetails{
+							NameGenerate:      "test-volume-",
+							MountPathGenerate: "/mnt/test-",
+						},
+					},
+				},
+			},
+		}
+		var handle, privateEndpointID string
+		test := testsuites.DynamicallyProvisionedCmdVolumeTest{
+			CSIDriver: testDriver,
+			Pods:      pods,
+			StorageClassParameters: map[string]string{
+				"resourceProvider":    "Microsoft.FileShares",
+				"networkEndpointType": "privateEndpoint",
+				"publicNetworkAccess": "Disabled",
+			},
+			AfterPodSucceeded: func(ctx context.Context, volumeHandles []string) {
+				gomega.Expect(volumeHandles).To(gomega.HaveLen(1))
+				handle = volumeHandles[0]
+				// With the public network access disabled, the mount that the pod did works only through the private
+				// endpoint.
+				eventuallyMFSFileShare(ctx, handle, func(g gomega.Gomega, share *armfileshares.FileShare) {
+					g.Expect(share.Properties.PublicNetworkAccess).To(gomega.HaveValue(gomega.Equal(armfileshares.PublicNetworkAccessDisabled)))
+					privateEndpointIDs := azure.MFSPrivateEndpointIDs(share)
+					g.Expect(privateEndpointIDs).To(gomega.HaveLen(1))
+					privateEndpointID = privateEndpointIDs[0]
+				})
+				eventuallyPrivateEndpointSucceeded(ctx, privateEndpointID)
+			},
+		}
+		test.Run(ctx, cs, ns)
+
+		// Run deleted the claim and waited for the persistent volume, so DeleteVolume has returned.
+		gomega.Expect(privateEndpointID).NotTo(gomega.BeEmpty(), "the tester did not call AfterPodSucceeded, so nothing was checked")
+		eventuallyMFSFileShareDeleted(ctx, handle)
+		eventuallyPrivateEndpointDeleted(ctx, privateEndpointID)
+	})
+
+	ginkgo.It("should snapshot a Microsoft.FileShares volume, and keep the file share and the snapshots when the claim is deleted first, until the snapshots are deleted [file.csi.azure.com] [mfs]", func(ctx ginkgo.SpecContext) {
+		skipIfNotTestingMFS()
+		skipIfUsingInTreeVolumePlugin()
+		skipIfTestingInWindowsCluster()
+
+		pod := testsuites.PodDetails{
+			Cmd: "echo 'hello world' > /mnt/test-1/data && grep 'hello world' /mnt/test-1/data",
+			Volumes: []testsuites.VolumeDetails{
+				{
+					ClaimSize: "100Gi",
+					VolumeMount: testsuites.VolumeMountDetails{
+						NameGenerate:      "test-volume-",
+						MountPathGenerate: "/mnt/test-",
+					},
+				},
+			},
+		}
+		var volumeHandle, privateEndpointID string
+		var snapshotHandles []string
+		sourceDeletedChecked := false
+		// getOnce runs one GET with a deadline, so that a poll does not wait for a request that does not return.
+		getOnce := func(ctx context.Context, get func(ctx context.Context) error) error {
+			getCtx, cancel := context.WithTimeout(ctx, mfsGetTimeout)
+			defer cancel()
+			return get(getCtx)
+		}
+		test := testsuites.DynamicallyProvisionedVolumeSnapshotTest{
+			CSIDriver: testDriver,
+			Pod:       pod,
+			// The private endpoint is part of the check: the delete of the file share also has to remove it.
+			StorageClassParameters: map[string]string{
+				"resourceProvider":    "Microsoft.FileShares",
+				"networkEndpointType": "privateEndpoint",
+				"publicNetworkAccess": "Disabled",
+			},
+			AfterSnapshotReady: func(ctx context.Context, handle, snapshotHandle string) {
+				volumeHandle = handle
+				// Each snapshot handle is the resource ID of a different snapshot of the source file share, and the snapshot is
+				// in Azure.
+				id, err := azurefile.GetMFSInfoFromSnapshotID(snapshotHandle)
+				framework.ExpectNoError(err)
+				gomega.Expect(id.Share.String()).To(gomega.Equal(handle))
+				gomega.Expect(snapshotHandles).NotTo(gomega.ContainElement(snapshotHandle))
+				snapshotHandles = append(snapshotHandles, snapshotHandle)
+				snapshot := eventuallyMFSSnapshot(ctx, snapshotHandle)
+				gomega.Expect(ptr.Deref(snapshot.ID, "")).To(gomega.BeEquivalentTo(snapshotHandle))
+				if privateEndpointID == "" {
+					eventuallyMFSFileShare(ctx, handle, func(g gomega.Gomega, share *armfileshares.FileShare) {
+						privateEndpointIDs := azure.MFSPrivateEndpointIDs(share)
+						g.Expect(privateEndpointIDs).To(gomega.HaveLen(1))
+						privateEndpointID = privateEndpointIDs[0]
+					})
+				}
+			},
+			// The driver refuses to delete a file share that has snapshots, and changes nothing. The checks read the
+			// file share and the snapshots in Azure, because Kubernetes reports a snapshot as ready after it is lost.
+			FailedDeleteMessage: "has snapshots",
+			WhileSourceDeleted: func(ctx context.Context, handle string, handles []string) {
+				sourceDeletedChecked = true
+				gomega.Expect(handle).To(gomega.Equal(volumeHandle))
+				gomega.Expect(handles).To(gomega.HaveLen(2))
+				gomega.Expect(handles).To(gomega.ConsistOf(snapshotHandles))
+				gomega.Consistently(func(g gomega.Gomega) {
+					g.Expect(getOnce(ctx, func(ctx context.Context) error {
+						_, err := suiteAzureClient.GetMFSFileShare(ctx, handle)
+						return err
+					})).To(gomega.Succeed(), "the file share is gone while its snapshots exist")
+					for _, snapshotHandle := range handles {
+						g.Expect(getOnce(ctx, func(ctx context.Context) error {
+							_, err := suiteAzureClient.GetMFSSnapshot(ctx, snapshotHandle)
+							return err
+						})).To(gomega.Succeed(), "the snapshot %s is gone", snapshotHandle)
+					}
+					g.Expect(getOnce(ctx, func(ctx context.Context) error {
+						_, err := suiteAzureClient.GetPrivateEndpointState(ctx, privateEndpointID)
+						return err
+					})).To(gomega.Succeed(), "the private endpoint is gone while the file share exists")
+				}).WithContext(ctx).WithTimeout(30 * time.Second).WithPolling(10 * time.Second).Should(gomega.Succeed())
+			},
+		}
+		test.Run(ctx, cs, snapshotrcs, ns)
+
+		// Run deleted the snapshots, and then waited for Kubernetes to delete the persistent volume, which the driver does
+		// after the snapshots are gone.
+		gomega.Expect(sourceDeletedChecked).To(gomega.BeTrue(), "the tester did not call WhileSourceDeleted, so nothing was checked")
+		gomega.Expect(snapshotHandles).To(gomega.HaveLen(2))
+		for _, snapshotHandle := range snapshotHandles {
+			eventuallyMFSSnapshotDeleted(ctx, snapshotHandle)
+		}
+		eventuallyMFSFileShareDeleted(ctx, volumeHandle)
+		eventuallyPrivateEndpointDeleted(ctx, privateEndpointID)
 	})
 })
 

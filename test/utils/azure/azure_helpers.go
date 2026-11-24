@@ -24,9 +24,11 @@ import (
 	"net/http"
 	"os"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/arm"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	armauthorization "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/authorization/armauthorization/v2"
 	armcompute "github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/compute/armcompute/v7"
@@ -139,12 +141,99 @@ func (az *Client) GetMFSFileShare(ctx context.Context, volumeHandle string) (*ar
 	return client.Get(ctx, id.ResourceGroup, id.Name)
 }
 
+// GetMFSSnapshot reads the snapshot of a file share that a snapshot ID names, with a GET through
+// ARM. The share and the snapshot come from the ID, so the tests do not copy the parsing rules.
+func (az *Client) GetMFSSnapshot(ctx context.Context, snapshotID string) (*armfileshares.FileShareSnapshot, error) {
+	id, err := azurefile.GetMFSInfoFromSnapshotID(snapshotID)
+	if err != nil {
+		return nil, err
+	}
+	client, err := az.factory.GetFileSharesRPSnapshotClientForSub(id.Share.SubscriptionID)
+	if err != nil {
+		return nil, err
+	}
+	return client.Get(ctx, id.Share.ResourceGroup, id.Share.Name, id.Snapshot)
+}
+
+// DeleteMFSFileShare deletes the file share that a volume handle names, and waits for the
+// deletion. A file share that does not exist counts as deleted, so a test can call it in its cleanup.
+func (az *Client) DeleteMFSFileShare(ctx context.Context, volumeHandle string) error {
+	id, err := azurefile.GetMFSFileShareInfo(volumeHandle)
+	if err != nil {
+		return err
+	}
+	client, err := az.factory.GetFileSharesRPClientForSub(id.SubscriptionID)
+	if err != nil {
+		return err
+	}
+	if err := client.Delete(ctx, id.ResourceGroup, id.Name); err != nil && !IsNotFound(err) {
+		return err
+	}
+	return nil
+}
+
+// MFSPrivateEndpointIDs returns the resource IDs of the private endpoints that are connected to a file share.
+func MFSPrivateEndpointIDs(share *armfileshares.FileShare) []string {
+	var ids []string
+	if share == nil || share.Properties == nil {
+		return ids
+	}
+	for _, connection := range share.Properties.PrivateEndpointConnections {
+		if connection != nil && connection.Properties != nil && connection.Properties.PrivateEndpoint != nil && connection.Properties.PrivateEndpoint.ID != nil {
+			ids = append(ids, *connection.Properties.PrivateEndpoint.ID)
+		}
+	}
+	return ids
+}
+
+// parsePrivateEndpointID parses the resource ID of a private endpoint. The ID must name a private endpoint in the
+// subscription, because the client of the factory reads only there, and a read of another subscription would return the
+// 404 of a resource that is not the one that the ID names.
+func parsePrivateEndpointID(id, subscriptionID string) (*arm.ResourceID, error) {
+	parsed, err := arm.ParseResourceID(id)
+	if err != nil {
+		return nil, err
+	}
+	if !strings.EqualFold(parsed.ResourceType.String(), "Microsoft.Network/privateEndpoints") {
+		return nil, fmt.Errorf("%s is not a private endpoint ID", id)
+	}
+	if !strings.EqualFold(parsed.SubscriptionID, subscriptionID) {
+		return nil, fmt.Errorf("private endpoint %s is not in the subscription %s of the client", id, subscriptionID)
+	}
+	return parsed, nil
+}
+
+// GetPrivateEndpointState reads the private endpoint that a resource ID names and returns its provisioning state. It
+// reads in the subscription of the client, and returns an error for an ID of another subscription. The function does
+// not name a network type, so that the tests do not depend on the version of the network SDK.
+func (az *Client) GetPrivateEndpointState(ctx context.Context, id string) (string, error) {
+	parsed, err := parsePrivateEndpointID(id, az.subscriptionID)
+	if err != nil {
+		return "", err
+	}
+	endpoint, err := az.factory.GetPrivateEndpointClient().Get(ctx, parsed.ResourceGroupName, parsed.Name, nil)
+	if err != nil {
+		return "", err
+	}
+	if endpoint == nil || endpoint.Properties == nil || endpoint.Properties.ProvisioningState == nil {
+		return "", fmt.Errorf("private endpoint %s has no provisioning state", id)
+	}
+	return string(*endpoint.Properties.ProvisioningState), nil
+}
+
 // IsNotFound reports whether err is the ARM response for a resource that does not exist: the status 404 with the code
 // ResourceNotFound. A missing resource group (ResourceGroupNotFound) is also a 404, but it does not show that a file
 // share was deleted.
 func IsNotFound(err error) bool {
 	var respErr *azcore.ResponseError
 	return errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound && respErr.ErrorCode == "ResourceNotFound"
+}
+
+// IsSnapshotNotFound reports whether err is the ARM response for a snapshot of a file share that does not exist: the
+// status 404 with the code ResourceNotFound, or with ParentResourceNotFound when the file share is also gone.
+func IsSnapshotNotFound(err error) bool {
+	var respErr *azcore.ResponseError
+	return IsNotFound(err) || (errors.As(err, &respErr) && respErr.StatusCode == http.StatusNotFound && respErr.ErrorCode == "ParentResourceNotFound")
 }
 
 func (az *Client) EnsureResourceGroup(ctx context.Context, name, location string, managedBy *string) (resourceGroup *resources.ResourceGroup, err error) {

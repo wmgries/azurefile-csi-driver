@@ -17,18 +17,24 @@ limitations under the License.
 package e2e
 
 import (
+	"context"
 	"fmt"
+	"regexp"
+	"strings"
 
 	"sigs.k8s.io/azurefile-csi-driver/test/e2e/driver"
 	"sigs.k8s.io/azurefile-csi-driver/test/e2e/testsuites"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
 	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/onsi/ginkgo/v2"
+	"github.com/onsi/gomega"
 	v1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/kubernetes/test/e2e/framework"
 	admissionapi "k8s.io/pod-security-admission/api"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -61,10 +67,13 @@ var _ = ginkgo.Describe("Pre-Provisioned", func() {
 		cs = f.ClientSet
 		ns = f.Namespace
 		testDriver = driver.InitAzureFileDriver()
+		// A spec that creates no volume, such as the Microsoft.FileShares specs, must not delete the volume of the spec
+		// before it.
+		volumeID = ""
 	})
 
 	ginkgo.AfterEach(func(ctx ginkgo.SpecContext) {
-		if !skipManuallyDeletingVolume {
+		if !skipManuallyDeletingVolume && volumeID != "" {
 			req := &csi.DeleteVolumeRequest{
 				VolumeId: volumeID,
 			}
@@ -270,7 +279,111 @@ var _ = ginkgo.Describe("Pre-Provisioned", func() {
 		}
 		test.Run(ctx, cs, ns)
 	})
+
+	ginkgo.It("should mount a file share of Microsoft.FileShares through a pre-provisioned volume that has only the handle [file.csi.azure.com] [mfs]", func(ctx ginkgo.SpecContext) {
+		skipIfNotTestingMFS()
+		skipIfUsingInTreeVolumePlugin()
+		skipIfTestingInWindowsCluster()
+
+		// The node reads the host name and the mount name of the file share with its identity, so the identity of the
+		// nodes needs the Reader role for the file share. The file share requires encryption in transit, the default,
+		// so the source of the mount is the local address of azurefile-proxy, with the export of the file share. The
+		// tester deletes the file share, because the AfterEach uses the in-process driver, which cannot delete it.
+		var handle string
+		test := testsuites.PreProvisionedMFSVolumeTest{
+			CSIDriver:              driver.InitAzureFileDriver(),
+			Pod:                    mfsStaticPod(),
+			StorageClassParameters: map[string]string{"resourceProvider": "Microsoft.FileShares"},
+			AzureClient:            suiteAzureClient,
+			StaticVolume: func(ctx context.Context, volumeHandle string) (map[string]string, string) {
+				handle = volumeHandle
+				_, _, export := mfsMountExport(ctx, volumeHandle, armfileshares.EncryptionInTransitRequiredEnabled)
+				return nil, mfsPodCommand(`127\.0\.0\.1`, export)
+			},
+		}
+		test.Run(ctx, cs, ns)
+		eventuallyMFSFileShareDeletedByTester(ctx, handle)
+	})
+
+	ginkgo.It("should mount a file share of Microsoft.FileShares through a pre-provisioned volume with server and shareName and without encryption in transit [file.csi.azure.com] [mfs]", func(ctx ginkgo.SpecContext) {
+		skipIfNotTestingMFS()
+		skipIfUsingInTreeVolumePlugin()
+		skipIfTestingInWindowsCluster()
+
+		var handle string
+		test := testsuites.PreProvisionedMFSVolumeTest{
+			CSIDriver:              driver.InitAzureFileDriver(),
+			Pod:                    mfsStaticPod(),
+			StorageClassParameters: map[string]string{"resourceProvider": "Microsoft.FileShares", "encryptInTransit": "false"},
+			AzureClient:            suiteAzureClient,
+			StaticVolume: func(ctx context.Context, volumeHandle string) (map[string]string, string) {
+				handle = volumeHandle
+				hostName, mountName, export := mfsMountExport(ctx, volumeHandle, armfileshares.EncryptionInTransitRequiredDisabled)
+				// A mount with encryption in transit has the local address of azurefile-proxy as its source, so a source
+				// that is the host name of the file share shows plain NFS. This holds with and without aznfs.
+				return map[string]string{
+						"server":           hostName,
+						"shareName":        mountName,
+						"encryptInTransit": "false",
+					},
+					mfsPodCommand(regexp.QuoteMeta(hostName), export)
+			},
+		}
+		test.Run(ctx, cs, ns)
+		eventuallyMFSFileShareDeletedByTester(ctx, handle)
+	})
 })
+
+// mfsMountExport reads the file share that a handle names, checks its requirement of encryption in transit, and returns
+// its host name, its mount name, and the path that a mount of it has after the address of the server:
+// /<account>/<mount name>. The account is the first label of the host name.
+func mfsMountExport(ctx context.Context, handle string, wantEncryption armfileshares.EncryptionInTransitRequired) (hostName, mountName, export string) {
+	eventuallyMFSFileShare(ctx, handle, func(g gomega.Gomega, share *armfileshares.FileShare) {
+		hostName = ptr.Deref(share.Properties.HostName, "")
+		mountName = ptr.Deref(share.Properties.MountName, "")
+		g.Expect(hostName).NotTo(gomega.BeEmpty())
+		g.Expect(mountName).NotTo(gomega.BeEmpty())
+		account, _, _ := strings.Cut(hostName, ".")
+		export = "/" + account + "/" + mountName
+		// The service omits the property when the file share does not require encryption.
+		required := armfileshares.EncryptionInTransitRequiredDisabled
+		if share.Properties.NfsProtocolProperties != nil {
+			required = ptr.Deref(share.Properties.NfsProtocolProperties.EncryptionInTransitRequired, required)
+		}
+		g.Expect(required).To(gomega.Equal(wantEncryption))
+	})
+	return hostName, mountName, export
+}
+
+// mfsPodCommand is the command of a static Microsoft.FileShares pod: it writes and reads a file, and checks that the
+// mount of /mnt/test-1 is NFS with the export of the file share on the server that sourceHost, a regular expression,
+// matches.
+func mfsPodCommand(sourceHost, export string) string {
+	return fmt.Sprintf("echo 'hello world' > /mnt/test-1/data && grep 'hello world' /mnt/test-1/data && grep -qE '^%s:%s /mnt/test-1 nfs4 ' /proc/mounts",
+		sourceHost, regexp.QuoteMeta(export))
+}
+
+// eventuallyMFSFileShareDeletedByTester checks that the tester of a static Microsoft.FileShares test deleted the file share
+// that it made. The driver does not delete it, because the reclaim policy is Retain.
+func eventuallyMFSFileShareDeletedByTester(ctx context.Context, handle string) {
+	gomega.Expect(handle).NotTo(gomega.BeEmpty(), "the tester did not call StaticVolume, so nothing was checked")
+	eventuallyMFSFileShareDeleted(ctx, handle)
+}
+
+// mfsStaticPod is the pod of a static Microsoft.FileShares test. The tester sets the command and the volume handle.
+func mfsStaticPod() testsuites.PodDetails {
+	return testsuites.PodDetails{
+		Volumes: []testsuites.VolumeDetails{
+			{
+				ClaimSize: fmt.Sprintf("%dGi", defaultDiskSize),
+				VolumeMount: testsuites.VolumeMountDetails{
+					NameGenerate:      "test-volume-",
+					MountPathGenerate: "/mnt/test-",
+				},
+			},
+		},
+	}
+}
 
 func makeCreateVolumeReq(volumeName, secretNamespace string) *csi.CreateVolumeRequest {
 	req := &csi.CreateVolumeRequest{

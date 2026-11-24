@@ -19,6 +19,7 @@ package testsuites
 import (
 	"context"
 	"fmt"
+	"maps"
 
 	"sigs.k8s.io/azurefile-csi-driver/test/e2e/driver"
 
@@ -59,6 +60,9 @@ type VolumeDetails struct {
 	Server             string
 	NodeStageSecretRef string
 	AccessModes        []v1.PersistentVolumeAccessMode
+	// Optional, used with pre-provisioned volumes. The attributes are added to the volume attributes of the PV after
+	// ShareName and Server, so a key that is also set there takes the value from here.
+	VolumeAttributes map[string]string
 }
 
 type VolumeMode int
@@ -271,13 +275,15 @@ func (volume *VolumeDetails) SetupPreProvisionedPersistentVolumeClaim(ctx contex
 	if volume.Server != "" {
 		attrib["server"] = volume.Server
 	}
+	maps.Copy(attrib, volume.VolumeAttributes)
 	nodeStageSecretRef := volume.NodeStageSecretRef
 	pv := csiDriver.GetPersistentVolume(volume.VolumeID, volume.FSType, volume.ClaimSize, volume.ReclaimPolicy, namespace.Name, attrib, nodeStageSecretRef)
 	pv.Spec.MountOptions = volume.MountOptions
 	tpv := NewTestPreProvisionedPersistentVolume(client, pv)
-	tpv.Create(ctx)
+	created := tpv.Create(ctx)
 	ginkgo.By("setting up the PVC")
 	tpvc := NewTestPersistentVolumeClaim(client, namespace, volume.ClaimSize, volume.VolumeMode, nil)
+	tpvc.volumeName = created.Name
 	tpvc.Create(ctx)
 	cleanupFuncs = append(cleanupFuncs, tpvc.DeleteBoundPersistentVolume)
 	cleanupFuncs = append(cleanupFuncs, tpvc.Cleanup)
