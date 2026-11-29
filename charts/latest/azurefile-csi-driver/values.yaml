@@ -170,7 +170,7 @@ feature:
   enableGetVolumeStats: true
   enableVolumeMountGroup: true
   # the default is also in the helper azurefile.enableMicrosoftFileShares of templates/_helpers.tpl
-  enableMicrosoftFileShares: false
+  enableMicrosoftFileShares: true
   fsGroupPolicy: ReadWriteOnceWithFSType
   requiresRepublish: true
   serviceAccountTokenInSecrets: false

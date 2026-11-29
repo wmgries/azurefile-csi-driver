@@ -122,9 +122,9 @@ function validate_enable_microsoft_fileshares() {
 echo "Checking --enable-microsoft-fileshares in the helm chart"
 # The Windows node has two templates, and the value of windows.useHostProcessContainers selects one.
 for host_process in true false; do
-  validate_enable_microsoft_fileshares false --set "windows.useHostProcessContainers=${host_process}"
-  validate_enable_microsoft_fileshares true --set "windows.useHostProcessContainers=${host_process}" --set feature.enableMicrosoftFileShares=true
+  validate_enable_microsoft_fileshares true --set "windows.useHostProcessContainers=${host_process}"
+  validate_enable_microsoft_fileshares false --set "windows.useHostProcessContainers=${host_process}" --set feature.enableMicrosoftFileShares=false
   # helm upgrade --reuse-values leaves the value out for a release that was made before it existed, as null does here.
-  validate_enable_microsoft_fileshares false --set "windows.useHostProcessContainers=${host_process}" --set feature.enableMicrosoftFileShares=null
+  validate_enable_microsoft_fileshares true --set "windows.useHostProcessContainers=${host_process}" --set feature.enableMicrosoftFileShares=null
 done
 echo "--enable-microsoft-fileshares matches the helm value in the controller and the Linux and Windows nodes."

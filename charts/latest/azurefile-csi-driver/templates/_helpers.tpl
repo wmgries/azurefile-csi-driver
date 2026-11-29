@@ -55,6 +55,6 @@ boolean after the equals sign. The default is the one of values.yaml. */}}
 {{- if hasKey .Values.feature "enableMicrosoftFileShares" -}}
 {{- .Values.feature.enableMicrosoftFileShares -}}
 {{- else -}}
-false
+true
 {{- end -}}
 {{- end -}}

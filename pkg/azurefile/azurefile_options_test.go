@@ -43,14 +43,19 @@ func TestDriverOptions_EnableMicrosoftFileShares(t *testing.T) {
 		expected bool
 	}{
 		{
-			desc:     "off by default",
+			desc:     "on by default",
 			args:     []string{},
-			expected: false,
+			expected: true,
 		},
 		{
 			desc:     "on with the flag",
 			args:     []string{"--enable-microsoft-fileshares=true"},
 			expected: true,
+		},
+		{
+			desc:     "off with the flag",
+			args:     []string{"--enable-microsoft-fileshares=false"},
+			expected: false,
 		},
 	}
 

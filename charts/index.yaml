@@ -815,7 +815,7 @@ entries:
     appVersion: latest
     created: "2026-08-07T14:35:49.684817456Z"
     description: Azure File Container Storage Interface (CSI) Storage Plugin
-    digest: ee85a6b9bdd4b1a3da173a1800caa629c3c1c652323d99dc94e4b37d0b193fe6
+    digest: 2cab21dd61b6629904e113124c75ddcafd4ade0b23ae5b2fa3f640e2f241fad9
     name: azurefile-csi-driver
     urls:
     - https://raw.githubusercontent.com/kubernetes-sigs/azurefile-csi-driver/master/charts/latest/azurefile-csi-driver-v0.0.0.tgz
