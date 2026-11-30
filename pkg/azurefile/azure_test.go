@@ -25,10 +25,13 @@ import (
 	"testing"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/network/armnetwork/v9"
+	"github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	fake "k8s.io/client-go/kubernetes/fake"
@@ -324,6 +327,40 @@ var _ = ginkgo.Describe("AzureFile", func() {
 	ginkgo.AfterEach(func() {
 		ctrl.Finish()
 	})
+	ginkgo.It("[fail] NetworkClientFactory is nil", func() {
+		d.cloud.NetworkClientFactory = nil
+		_, err := d.updateSubnetServiceEndpoints(ctx, "", "", "subnetname")
+		gomega.Expect(err).To(gomega.MatchError("NetworkClientFactory is nil, check the cloud config of the driver"))
+	})
+
+	ginkgo.It("[fail] cloud is nil", func() {
+		d.cloud = nil
+		_, err := d.updateSubnetServiceEndpoints(ctx, "", "", "subnetname")
+		gomega.Expect(err).To(gomega.MatchError("NetworkClientFactory is nil, check the cloud config of the driver"))
+	})
+
+	// The chart lets the controller start with no cloud config, and then the driver has no network client factory.
+	ginkgo.It("[fail] CreateVolume of an NFS volume returns an error and does not panic with no network client factory", func() {
+		d.cloud = &storage.AccountRepo{}
+		d.cloud.SubscriptionID = "sub"
+		d.cloud.ResourceGroup = "rg"
+		d.cloud.Location = "loc"
+		d.cloud.VnetName = "vnet"
+
+		_, err := d.CreateVolume(ctx, &csi.CreateVolumeRequest{
+			Name: "pvc-1234",
+			VolumeCapabilities: []*csi.VolumeCapability{{
+				AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+				AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+			}},
+			Parameters:    map[string]string{"protocol": "nfs"},
+			CapacityRange: &csi.CapacityRange{RequiredBytes: 100 * 1024 * 1024 * 1024},
+		})
+
+		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal,
+			"update service endpoints failed with error: NetworkClientFactory is nil, check the cloud config of the driver")))
+	})
+
 	ginkgo.It("[fail] subnet name is nil", func() {
 		mockSubnetClient.EXPECT().Get(gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(&armnetwork.Subnet{}, nil).Times(1)
 		_, err := d.updateSubnetServiceEndpoints(ctx, "", "", "subnetname")

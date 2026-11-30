@@ -209,6 +209,10 @@ func getKubeConfig(kubeconfig string, enableWindowsHostProcess bool) (config *re
 
 func (d *Driver) updateSubnetServiceEndpoints(ctx context.Context, vnetResourceGroup, vnetName, subnetName string) ([]string, error) {
 	var vnetResourceIDs []string
+	// The cloud config can be missing or invalid, and the driver then has no network client factory.
+	if d.cloud == nil || d.cloud.NetworkClientFactory == nil {
+		return vnetResourceIDs, fmt.Errorf("NetworkClientFactory is nil, check the cloud config of the driver")
+	}
 	if d.cloud.NetworkClientFactory.GetSubnetClient() == nil {
 		return vnetResourceIDs, fmt.Errorf("SubnetsClient is nil")
 	}
