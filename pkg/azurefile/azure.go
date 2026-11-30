@@ -230,7 +230,9 @@ func (d *Driver) updateSubnetServiceEndpoints(ctx context.Context, vnetResourceG
 		return vnetResourceIDs, fmt.Errorf("vnetName or location is empty")
 	}
 
-	lockKey := vnetResourceGroup + vnetName + subnetName
+	// The names have no slash, so a slash between them keeps the key of one network from being the key of another:
+	// without it, vnet "edge" with subnet "apps" and vnet "edgeapps" with no subnet have the same key.
+	lockKey := vnetResourceGroup + "/" + vnetName + "/" + subnetName
 	cache, err := d.subnetCache.Get(ctx, lockKey, azcache.CacheReadTypeDefault)
 	if err != nil {
 		return nil, err

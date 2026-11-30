@@ -331,6 +331,54 @@ var _ = ginkgo.Describe("AzureFile", func() {
 		gomega.Expect(err).To(gomega.Equal(expectedErr), "Unexpected error:", err)
 	})
 
+	withStorageEndpoint := func(name string) *armnetwork.Subnet {
+		return &armnetwork.Subnet{
+			Name: ptr.To(name),
+			Properties: &armnetwork.SubnetPropertiesFormat{
+				ServiceEndpoints: []*armnetwork.ServiceEndpointPropertiesFormat{{Service: ptr.To(storageService)}},
+			},
+		}
+	}
+
+	ginkgo.It("[success] two networks whose names join to the same text each get their own subnets", func() {
+		// vnet "edge" with subnet "apps" and vnet "edgeapps" with no subnet join to "rgedgeapps".
+		mockSubnetClient.EXPECT().Get(gomock.Any(), "rg", "edge", "apps", gomock.Any()).Return(withStorageEndpoint("apps"), nil).Times(1)
+		mockSubnetClient.EXPECT().List(gomock.Any(), "rg", "edgeapps").Return([]*armnetwork.Subnet{withStorageEndpoint("web")}, nil).Times(1)
+
+		first, err := d.updateSubnetServiceEndpoints(ctx, "rg", "edge", "apps")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(first).To(gomega.ConsistOf(gomega.HaveSuffix("/virtualNetworks/edge/subnets/apps")))
+
+		second, err := d.updateSubnetServiceEndpoints(ctx, "rg", "edgeapps", "")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(second).To(gomega.ConsistOf(gomega.HaveSuffix("/virtualNetworks/edgeapps/subnets/web")))
+	})
+
+	ginkgo.It("[success] a resource group and a VNet whose names join to the same text each get their own subnets", func() {
+		// resource group "rg" with vnet "edge" and resource group "rge" with vnet "dge" join to "rgedge", also with a
+		// separator before the subnet only.
+		mockSubnetClient.EXPECT().Get(gomock.Any(), "rg", "edge", "apps", gomock.Any()).Return(withStorageEndpoint("apps"), nil).Times(1)
+		mockSubnetClient.EXPECT().Get(gomock.Any(), "rge", "dge", "apps", gomock.Any()).Return(withStorageEndpoint("apps"), nil).Times(1)
+
+		first, err := d.updateSubnetServiceEndpoints(ctx, "rg", "edge", "apps")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(first).To(gomega.ConsistOf(gomega.ContainSubstring("/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/edge/subnets/apps")))
+
+		second, err := d.updateSubnetServiceEndpoints(ctx, "rge", "dge", "apps")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(second).To(gomega.ConsistOf(gomega.ContainSubstring("/resourceGroups/rge/providers/Microsoft.Network/virtualNetworks/dge/subnets/apps")))
+	})
+
+	ginkgo.It("[success] the same network is read once and then served from the cache", func() {
+		mockSubnetClient.EXPECT().Get(gomock.Any(), "rg", "edge", "apps", gomock.Any()).Return(withStorageEndpoint("apps"), nil).Times(1)
+
+		first, err := d.updateSubnetServiceEndpoints(ctx, "rg", "edge", "apps")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		second, err := d.updateSubnetServiceEndpoints(ctx, "rg", "edge", "apps")
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(second).To(gomega.Equal(first))
+	})
+
 	ginkgo.It("[success] ServiceEndpoints is nil", func() {
 		fakeSubnet := &armnetwork.Subnet{
 			Properties: &armnetwork.SubnetPropertiesFormat{},
