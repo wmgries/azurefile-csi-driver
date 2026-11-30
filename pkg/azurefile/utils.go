@@ -66,9 +66,10 @@ func (lm *lockMap) LockEntry(entry string) {
 	if _, exists := lm.mutexMap[entry]; !exists {
 		lm.addEntry(entry)
 	}
-
+	// read the mutex before the map lock is released, because another goroutine can add an entry at any time
+	mutex := lm.mutexMap[entry]
 	lm.Unlock()
-	lm.lockEntry(entry)
+	mutex.Lock()
 }
 
 // UnlockEntry release the lock associated with the specific entry
@@ -84,10 +85,6 @@ func (lm *lockMap) UnlockEntry(entry string) {
 
 func (lm *lockMap) addEntry(entry string) {
 	lm.mutexMap[entry] = &sync.Mutex{}
-}
-
-func (lm *lockMap) lockEntry(entry string) {
-	lm.mutexMap[entry].Lock()
 }
 
 func (lm *lockMap) unlockEntry(entry string) {

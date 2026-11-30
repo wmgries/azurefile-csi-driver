@@ -23,6 +23,7 @@ import (
 	"os"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -107,6 +108,55 @@ func TestUnlockEntryNotExists(t *testing.T) {
 	// entry2 does not exist
 	testLockMap.UnlockEntry("entry2")
 	testLockMap.UnlockEntry("entry1")
+}
+
+// Goroutines that lock entries that are not in the map yet add to the map while others read it. A read of a map during
+// a write of the map is a fatal error of the runtime, which no recover can catch, and the race detector reports it.
+func TestConcurrentLockEntryOfNewEntries(t *testing.T) {
+	testLockMap := newLockMap()
+	const workers, entriesPerWorker = 64, 100
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < entriesPerWorker; i++ {
+				entry := fmt.Sprintf("entry-%d-%d", worker, i)
+				testLockMap.LockEntry(entry)
+				testLockMap.UnlockEntry(entry)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+}
+
+// The entry is held by one goroutine at a time, also when the goroutines add the entry and lock it at the same time.
+func TestLockEntryExcludesGoroutinesOfOneEntry(t *testing.T) {
+	testLockMap := newLockMap()
+	const workers, rounds = 32, 100
+
+	counter := 0
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for worker := 0; worker < workers; worker++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			for i := 0; i < rounds; i++ {
+				testLockMap.LockEntry("shared")
+				counter++
+				testLockMap.UnlockEntry("shared")
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	assert.Equal(t, workers*rounds, counter)
 }
 
 func TestIsDiskFsType(t *testing.T) {
