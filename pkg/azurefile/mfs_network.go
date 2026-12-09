@@ -355,10 +355,11 @@ func (d *fileSharesResourceProvider) resolveMFSNetwork(opts *mfsCreateOptions) *
 }
 
 // ensureMFSPrivateDNS creates the private DNS zone, and then the VNet link, for the private endpoint of a file share.
-// A zone or a link that exists is used as it is, as in classic. The driver does not check the VNet of a link that has
-// the name. CreateVolume calls this before it creates the file share, as classic does before it creates a storage
-// account, so that a missing permission on the DNS resource group fails the call before the file share exists. The
-// driver never deletes the zone or the link, because other volumes, and classic volumes, use them.
+// An existing zone is used as it is; an existing VNet link must point to the target VNet (otherwise FailedPrecondition,
+// unlike classic which does not check the link's VNet). CreateVolume calls this before it creates the file share, as
+// classic does before it creates a storage account, so that a missing permission on the DNS resource group fails the
+// call before the file share exists. The driver never deletes the zone or the link, because other volumes, and classic
+// volumes, use them.
 //
 // Differs from classic: the create is the create-only Create of the azclient, which sends If-None-Match: *. Classic calls
 // CreateOrUpdate, an unconditional PUT, which can update a zone or a link that another request created after our read.
@@ -389,8 +390,25 @@ func (d *fileSharesResourceProvider) ensureMFSPrivateDNS(ctx context.Context, ne
 	linkClient := factory.GetVirtualNetworkLinkClient()
 	return ensureMFSNetworkResource(id, link,
 		func() error {
-			_, err := linkClient.Get(ctx, dns.zoneResourceGroup, dns.zoneName, dns.linkName)
-			return err
+			existing, err := linkClient.Get(ctx, dns.zoneResourceGroup, dns.zoneName, dns.linkName)
+			if err != nil {
+				return err
+			}
+			var existingVNetID string
+			if existing != nil && existing.Properties != nil && existing.Properties.VirtualNetwork != nil {
+				existingVNetID = ptr.Deref(existing.Properties.VirtualNetwork.ID, "")
+			}
+			if !strings.EqualFold(existingVNetID, dns.vnetID) {
+				actualDesc := existingVNetID
+				if actualDesc == "" {
+					actualDesc = "no virtual network"
+				}
+				return newMFSStatusError(codes.FailedPrecondition,
+					fmt.Sprintf("%s points to %s, not %s", link, actualDesc, dns.vnetID),
+					id.String(),
+					"the driver did not overwrite the existing link: set vnetLinkName in the StorageClass to another name, or update the existing virtual network link to point to "+dns.vnetID)
+			}
+			return nil
 		},
 		func() error {
 			_, err := linkClient.Create(ctx, dns.zoneResourceGroup, dns.zoneName, dns.linkName, armprivatedns.VirtualNetworkLink{
@@ -422,14 +440,21 @@ func ensureMFSNetworkResource(id MFSVolumeID, resource string, get, create func(
 	if err == nil {
 		return nil
 	}
+	if _, ok := status.FromError(err); ok {
+		return err
+	}
 	if !isMFSNotFound(err) {
 		return newMFSNetworkError(err, "get", resource, id)
 	}
 	klog.V(2).Infof("create %s", resource)
 	if err := create(); err != nil {
-		if get() == nil {
+		rereadErr := get()
+		if rereadErr == nil {
 			klog.V(2).Infof("%s exists after its create failed with: %v", resource, err)
 			return nil
+		}
+		if _, ok := status.FromError(rereadErr); ok {
+			return rereadErr
 		}
 		return newMFSNetworkError(err, "create", resource, id)
 	}

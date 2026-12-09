@@ -3180,11 +3180,18 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			}
 			return share
 		}
+		matchingLink := &armprivatedns.VirtualNetworkLink{
+			Properties: &armprivatedns.VirtualNetworkLinkProperties{
+				VirtualNetwork: &armprivatedns.SubResource{
+					ID: to.Ptr("/subscriptions/cloud-sub/resourceGroups/vnet-rg/providers/Microsoft.Network/virtualNetworks/vnet"),
+				},
+			},
+		}
 		// expectDNSExists expects the private DNS zone and the VNet link to exist, and to be read once for each call of
 		// CreateVolume. There is no expectation for a delete of either, so a delete fails the test.
 		expectDNSExists := func(calls int) {
 			zoneClient.EXPECT().Get(gomock.Any(), "vnet-rg", zoneName).Return(&armprivatedns.PrivateZone{}, nil).Times(calls)
-			linkClient.EXPECT().Get(gomock.Any(), "vnet-rg", zoneName, linkName).Return(&armprivatedns.VirtualNetworkLink{}, nil).Times(calls)
+			linkClient.EXPECT().Get(gomock.Any(), "vnet-rg", zoneName, linkName).Return(matchingLink, nil).Times(calls)
 		}
 		// expectSubnet expects the subnet of the private endpoint to be read the given number of times: once for each call
 		// that creates the private endpoint. The VNet of the cloud config is not read, because the cloud config has the
@@ -3296,6 +3303,23 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			expectNameUnlocked()
 		})
 
+		ginkgo.It("stops with FailedPrecondition when an existing VNet link points to another VNet, before the file share", func(ctx context.Context) {
+			zoneClient.EXPECT().Get(gomock.Any(), "vnet-rg", zoneName).Return(&armprivatedns.PrivateZone{}, nil)
+			linkClient.EXPECT().Get(gomock.Any(), "vnet-rg", zoneName, linkName).Return(&armprivatedns.VirtualNetworkLink{
+				Properties: &armprivatedns.VirtualNetworkLinkProperties{
+					VirtualNetwork: &armprivatedns.SubResource{
+						ID: to.Ptr("/subscriptions/cloud-sub/resourceGroups/other-rg/providers/Microsoft.Network/virtualNetworks/vnet"),
+					},
+				},
+			}, nil)
+
+			_, err := d.CreateVolume(ctx, newRequest(nil))
+			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.FailedPrecondition))
+			gomega.Expect(status.Convert(err).Message()).To(gomega.ContainSubstring("other-rg"))
+			gomega.Expect(status.Convert(err).Message()).To(gomega.ContainSubstring("vnetLinkName"))
+			expectNameUnlocked()
+		})
+
 		// The check comes before any call to Azure, and the mocks have no expectation. It comes after the lock of the volume
 		// name, as the other checks of the parameters do, and a request that finds the lock held gets Aborted and is retried.
 		ginkgo.DescribeTable("rejects a subnet that a private endpoint cannot use, before any call",
@@ -3380,7 +3404,7 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 		dnsReads := func() []any {
 			return []any{
 				zoneClient.EXPECT().Get(gomock.Any(), "vnet-rg", zoneName).Return(&armprivatedns.PrivateZone{}, nil),
-				linkClient.EXPECT().Get(gomock.Any(), "vnet-rg", zoneName, linkName).Return(&armprivatedns.VirtualNetworkLink{}, nil),
+				linkClient.EXPECT().Get(gomock.Any(), "vnet-rg", zoneName, linkName).Return(matchingLink, nil),
 			}
 		}
 		subnetRead := func() any {

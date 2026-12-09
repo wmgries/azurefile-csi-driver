@@ -251,9 +251,21 @@ func TestEnsureMFSPrivateDNS(t *testing.T) {
 		},
 		{
 			// The cloud config has no VNet resource group, so the resource group of the cluster is the default. The
-			// StorageClass sets only the VNet name, so the default link name has it. The link has another VNet, and the
-			// driver uses it as it is.
-			name: "the zone and the link exist, so nothing is created",
+			// StorageClass sets only the VNet name, so the default link name has it. Matching VNet IDs compare case-insensitively.
+			name: "the zone and the link exist for the same VNet in another case, so nothing is created",
+			opts: mfsCreateOptions{VNetName: "sc-vnet"},
+			cloud: func(cloud *storage.AccountRepo) {
+				cloud.VnetResourceGroup = ""
+			},
+			expect: func(m mocks) {
+				gomock.InOrder(
+					m.zones.EXPECT().Get(ctx, "cloud-rg", zoneName).Return(&armprivatedns.PrivateZone{}, nil),
+					m.links.EXPECT().Get(ctx, "cloud-rg", zoneName, "sc-vnet-vnetlink").Return(to.Ptr(linkBody(vnetID("CLOUD-SUB", "Cloud-RG", "SC-VNET"))), nil),
+				)
+			},
+		},
+		{
+			name: "the link exists for another VNet, so the call fails with FailedPrecondition",
 			opts: mfsCreateOptions{VNetName: "sc-vnet"},
 			cloud: func(cloud *storage.AccountRepo) {
 				cloud.VnetResourceGroup = ""
@@ -264,6 +276,73 @@ func TestEnsureMFSPrivateDNS(t *testing.T) {
 					m.links.EXPECT().Get(ctx, "cloud-rg", zoneName, "sc-vnet-vnetlink").Return(to.Ptr(linkBody(vnetID("cloud-sub", "other-rg", "other-vnet"))), nil),
 				)
 			},
+			wantErr: status.Error(codes.FailedPrecondition,
+				"virtual network link sc-vnet-vnetlink of the private DNS zone "+zoneName+" in resource group cloud-rg points to "+
+					vnetID("cloud-sub", "other-rg", "other-vnet")+", not "+vnetID("cloud-sub", "cloud-rg", "sc-vnet")+". File share "+id.String()+
+					". the driver did not overwrite the existing link: set vnetLinkName in the StorageClass to another name, or update the existing virtual network link to point to "+
+					vnetID("cloud-sub", "cloud-rg", "sc-vnet")),
+		},
+		{
+			name: "the link exists for a VNet with the same name in another resource group, so the call fails with FailedPrecondition",
+			opts: mfsCreateOptions{VNetName: "sc-vnet"},
+			cloud: func(cloud *storage.AccountRepo) {
+				cloud.VnetResourceGroup = ""
+			},
+			expect: func(m mocks) {
+				gomock.InOrder(
+					m.zones.EXPECT().Get(ctx, "cloud-rg", zoneName).Return(&armprivatedns.PrivateZone{}, nil),
+					m.links.EXPECT().Get(ctx, "cloud-rg", zoneName, "sc-vnet-vnetlink").Return(to.Ptr(linkBody(vnetID("cloud-sub", "other-rg", "sc-vnet"))), nil),
+				)
+			},
+			wantErr: status.Error(codes.FailedPrecondition,
+				"virtual network link sc-vnet-vnetlink of the private DNS zone "+zoneName+" in resource group cloud-rg points to "+
+					vnetID("cloud-sub", "other-rg", "sc-vnet")+", not "+vnetID("cloud-sub", "cloud-rg", "sc-vnet")+". File share "+id.String()+
+					". the driver did not overwrite the existing link: set vnetLinkName in the StorageClass to another name, or update the existing virtual network link to point to "+
+					vnetID("cloud-sub", "cloud-rg", "sc-vnet")),
+		},
+		{
+			name: "the link exists with nil response, so the call fails with FailedPrecondition",
+			expect: func(m mocks) {
+				gomock.InOrder(
+					m.zones.EXPECT().Get(ctx, "vnet-rg", zoneName).Return(&armprivatedns.PrivateZone{}, nil),
+					m.links.EXPECT().Get(ctx, "vnet-rg", zoneName, "cloud-vnet-vnetlink").Return(nil, nil),
+				)
+			},
+			wantErr: status.Error(codes.FailedPrecondition,
+				"virtual network link cloud-vnet-vnetlink of the "+zoneDescription+" points to no virtual network, not "+
+					vnetID("cloud-sub", "vnet-rg", "cloud-vnet")+". File share "+id.String()+
+					". the driver did not overwrite the existing link: set vnetLinkName in the StorageClass to another name, or update the existing virtual network link to point to "+
+					vnetID("cloud-sub", "vnet-rg", "cloud-vnet")),
+		},
+		{
+			name: "the link exists with nil Properties, so the call fails with FailedPrecondition",
+			expect: func(m mocks) {
+				gomock.InOrder(
+					m.zones.EXPECT().Get(ctx, "vnet-rg", zoneName).Return(&armprivatedns.PrivateZone{}, nil),
+					m.links.EXPECT().Get(ctx, "vnet-rg", zoneName, "cloud-vnet-vnetlink").Return(&armprivatedns.VirtualNetworkLink{}, nil),
+				)
+			},
+			wantErr: status.Error(codes.FailedPrecondition,
+				"virtual network link cloud-vnet-vnetlink of the "+zoneDescription+" points to no virtual network, not "+
+					vnetID("cloud-sub", "vnet-rg", "cloud-vnet")+". File share "+id.String()+
+					". the driver did not overwrite the existing link: set vnetLinkName in the StorageClass to another name, or update the existing virtual network link to point to "+
+					vnetID("cloud-sub", "vnet-rg", "cloud-vnet")),
+		},
+		{
+			name: "the link exists with nil VirtualNetwork, so the call fails with FailedPrecondition",
+			expect: func(m mocks) {
+				gomock.InOrder(
+					m.zones.EXPECT().Get(ctx, "vnet-rg", zoneName).Return(&armprivatedns.PrivateZone{}, nil),
+					m.links.EXPECT().Get(ctx, "vnet-rg", zoneName, "cloud-vnet-vnetlink").Return(&armprivatedns.VirtualNetworkLink{
+						Properties: &armprivatedns.VirtualNetworkLinkProperties{},
+					}, nil),
+				)
+			},
+			wantErr: status.Error(codes.FailedPrecondition,
+				"virtual network link cloud-vnet-vnetlink of the "+zoneDescription+" points to no virtual network, not "+
+					vnetID("cloud-sub", "vnet-rg", "cloud-vnet")+". File share "+id.String()+
+					". the driver did not overwrite the existing link: set vnetLinkName in the StorageClass to another name, or update the existing virtual network link to point to "+
+					vnetID("cloud-sub", "vnet-rg", "cloud-vnet")),
 		},
 		{
 			name: "the zone and the link do not exist, and the StorageClass has the VNet",
@@ -346,7 +425,7 @@ func TestEnsureMFSPrivateDNS(t *testing.T) {
 					m.zones.EXPECT().Get(ctx, "vnet-rg", zoneName).Return(nil, notFound),
 					m.zones.EXPECT().Create(ctx, "vnet-rg", zoneName, zoneBody).Return(nil, conflict),
 					m.zones.EXPECT().Get(ctx, "vnet-rg", zoneName).Return(&armprivatedns.PrivateZone{}, nil),
-					m.links.EXPECT().Get(ctx, "vnet-rg", zoneName, "cloud-vnet-vnetlink").Return(&armprivatedns.VirtualNetworkLink{}, nil),
+					m.links.EXPECT().Get(ctx, "vnet-rg", zoneName, "cloud-vnet-vnetlink").Return(to.Ptr(linkBody(vnetID("cloud-sub", "vnet-rg", "cloud-vnet"))), nil),
 				)
 			},
 		},
@@ -369,7 +448,7 @@ func TestEnsureMFSPrivateDNS(t *testing.T) {
 					m.zones.EXPECT().Get(ctx, "vnet-rg", zoneName).Return(nil, notFound),
 					m.zones.EXPECT().Create(ctx, "vnet-rg", zoneName, zoneBody).Return(nil, createNotFound),
 					m.zones.EXPECT().Get(ctx, "vnet-rg", zoneName).Return(&armprivatedns.PrivateZone{}, nil),
-					m.links.EXPECT().Get(ctx, "vnet-rg", zoneName, "cloud-vnet-vnetlink").Return(&armprivatedns.VirtualNetworkLink{}, nil),
+					m.links.EXPECT().Get(ctx, "vnet-rg", zoneName, "cloud-vnet-vnetlink").Return(to.Ptr(linkBody(vnetID("cloud-sub", "vnet-rg", "cloud-vnet"))), nil),
 				)
 			},
 		},
@@ -418,9 +497,26 @@ func TestEnsureMFSPrivateDNS(t *testing.T) {
 					m.zones.EXPECT().Get(ctx, "vnet-rg", zoneName).Return(&armprivatedns.PrivateZone{}, nil),
 					m.links.EXPECT().Get(ctx, "vnet-rg", zoneName, "cloud-vnet-vnetlink").Return(nil, notFound),
 					m.links.EXPECT().Create(ctx, "vnet-rg", zoneName, "cloud-vnet-vnetlink", gomock.Any()).Return(nil, forbidden),
-					m.links.EXPECT().Get(ctx, "vnet-rg", zoneName, "cloud-vnet-vnetlink").Return(&armprivatedns.VirtualNetworkLink{}, nil),
+					m.links.EXPECT().Get(ctx, "vnet-rg", zoneName, "cloud-vnet-vnetlink").Return(to.Ptr(linkBody(vnetID("cloud-sub", "vnet-rg", "cloud-vnet"))), nil),
 				)
 			},
+		},
+		{
+			name: "the link create conflicts, and the reread finds a link for another VNet",
+			expect: func(m mocks) {
+				gomock.InOrder(
+					m.zones.EXPECT().Get(ctx, "vnet-rg", zoneName).Return(&armprivatedns.PrivateZone{}, nil),
+					m.links.EXPECT().Get(ctx, "vnet-rg", zoneName, "cloud-vnet-vnetlink").Return(nil, notFound),
+					m.links.EXPECT().Create(ctx, "vnet-rg", zoneName, "cloud-vnet-vnetlink",
+						linkBody(vnetID("cloud-sub", "vnet-rg", "cloud-vnet"))).Return(nil, conflict),
+					m.links.EXPECT().Get(ctx, "vnet-rg", zoneName, "cloud-vnet-vnetlink").Return(to.Ptr(linkBody(vnetID("cloud-sub", "other-rg", "other-vnet"))), nil),
+				)
+			},
+			wantErr: status.Error(codes.FailedPrecondition,
+				"virtual network link cloud-vnet-vnetlink of the "+zoneDescription+" points to "+
+					vnetID("cloud-sub", "other-rg", "other-vnet")+", not "+vnetID("cloud-sub", "vnet-rg", "cloud-vnet")+". File share "+id.String()+
+					". the driver did not overwrite the existing link: set vnetLinkName in the StorageClass to another name, or update the existing virtual network link to point to "+
+					vnetID("cloud-sub", "vnet-rg", "cloud-vnet")),
 		},
 	}
 	for _, test := range tests {
