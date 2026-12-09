@@ -440,11 +440,11 @@ func (d *fileSharesResourceProvider) deleteVolume(ctx context.Context, req *csi.
 		return nil, err
 	}
 
-	lockKey := mfsVolumeLockKey(*id)
-	if acquired := d.volumeLocks.TryAcquire(lockKey); !acquired {
-		return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, volumeID)
+	releaseLock, err := d.acquireMFSShareLock(ctx, *id, volumeID)
+	if err != nil {
+		return nil, err
 	}
-	defer d.volumeLocks.Release(lockKey)
+	defer releaseLock()
 
 	mc := newMFSMetricContext("controller_delete_volume").WithBasicVolumeInfo(id.ResourceGroup, id.SubscriptionID, d.Name)
 	defer func() {
@@ -883,14 +883,15 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 		return nil, err
 	}
 
-	// Differs from classic: CreateSnapshot and DeleteVolume of one volume exclude each other in one driver process, so
-	// that a delete cannot pass its check for snapshots while this call adds one. The loser returns Aborted, and the
-	// sidecar retries. Two creates of one volume exclude each other too.
-	lockKey := mfsVolumeLockKey(*shareID)
-	if acquired := d.volumeLocks.TryAcquire(lockKey); !acquired {
-		return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, sourceVolumeID)
+	// Differs from classic: CreateSnapshot and DeleteVolume of one volume exclude each other across controller
+	// replicas (via Kubernetes Lease when kubeClient is configured) and within one process (via d.volumeLocks), so a
+	// delete cannot pass its check for snapshots while this call adds one. The loser returns Aborted, and the sidecar
+	// retries. Two creates of one volume exclude each other too.
+	releaseLock, err := d.acquireMFSShareLock(ctx, *shareID, sourceVolumeID)
+	if err != nil {
+		return nil, err
 	}
-	defer d.volumeLocks.Release(lockKey)
+	defer releaseLock()
 
 	mc := newMFSMetricContext("controller_create_snapshot").WithBasicVolumeInfo(shareID.ResourceGroup, shareID.SubscriptionID, d.Name)
 	defer func() {

@@ -90,6 +90,7 @@ func getCloudProvider(ctx context.Context, kubeconfig, nodeID, secretName, secre
 			kubeClient, err = clientset.NewForConfig(kubeCfg)
 			if err != nil {
 				klog.Warningf("NewForConfig failed with error: %v", err)
+				kubeClient = nil
 			}
 		} else {
 			klog.Warningf("get kubeconfig(%s) failed with error: %v", kubeconfig, err)
