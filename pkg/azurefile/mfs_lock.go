@@ -21,9 +21,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/codes"
@@ -37,12 +39,24 @@ import (
 )
 
 const (
+	mfsShareLeaseReleaseTimeout = 5 * time.Second
+	mfsShareLeaseAcquireRetries = 3
+	mfsServiceAccountNSPath     = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+)
+
+var (
 	mfsShareLeaseTTLSeconds    int32 = 60
 	mfsShareLeaseRenewInterval       = 20 * time.Second
-	mfsShareLeaseReleaseTimeout      = 5 * time.Second
-	mfsShareLeaseAcquireRetries      = 3
-	mfsServiceAccountNSPath          = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+	mfsLockNow                       = func() time.Time { return time.Now().UTC() }
+	errMFSLeaseLost                  = errors.New("MFS share lock lease lost")
 )
+
+func checkMFSLockContext(ctx context.Context, errTarget string) error {
+	if cause := context.Cause(ctx); errors.Is(cause, errMFSLeaseLost) {
+		return status.Errorf(codes.Aborted, "lost lock lease for %s: %v", errTarget, cause)
+	}
+	return nil
+}
 
 // mfsShareLeaseName returns a deterministic, DNS-1123-compliant Lease name (41 chars)
 // for a Microsoft.FileShares file share, ignoring case and any #<owner> handle suffix.
@@ -99,16 +113,24 @@ func isMFSLeaseExpired(lease *coordinationv1.Lease, now time.Time) bool {
 }
 
 // acquireMFSShareLock serializes DeleteVolume and CreateSnapshot for the same file share
-// within the process via d.volumeLocks and across controller Pods via a Kubernetes Lease
-// when d.kubeClient is available.
-func (d *fileSharesResourceProvider) acquireMFSShareLock(ctx context.Context, id MFSVolumeID, errTarget string) (func(), error) {
+// within the process via d.volumeLocks and across controller Pods via a Kubernetes Lease.
+// It fails closed when d.kubeClient is nil unless kubeconfig == noNeedKubeConfig, and
+// returns a lockCtx that is canceled if Lease renewal fails or the local TTL expires.
+func (d *fileSharesResourceProvider) acquireMFSShareLock(ctx context.Context, id MFSVolumeID, errTarget string) (context.Context, func(), error) {
+	if d.kubeClient == nil && d.kubeconfig != noNeedKubeConfig {
+		return nil, nil, status.Errorf(codes.FailedPrecondition, "cannot lock file share %s across controller replicas: kubeClient is nil", errTarget)
+	}
+
 	lockKey := mfsVolumeLockKey(id)
 	if acquired := d.volumeLocks.TryAcquire(lockKey); !acquired {
-		return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
+		return nil, nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
 	}
 	if d.kubeClient == nil {
-		klog.V(2).Infof("kubeClient is nil, locking file share(%s) in-process only", id)
-		return func() { d.volumeLocks.Release(lockKey) }, nil
+		klog.Warningf("kubeClient is nil (%s), locking file share(%s) in-process only", noNeedKubeConfig, id)
+		var once sync.Once
+		return ctx, func() {
+			once.Do(func() { d.volumeLocks.Release(lockKey) })
+		}, nil
 	}
 
 	releaseLocal := true
@@ -124,8 +146,10 @@ func (d *fileSharesResourceProvider) acquireMFSShareLock(ctx context.Context, id
 	ttl := mfsShareLeaseTTLSeconds
 
 	var held *coordinationv1.Lease
+	var lastRenewTime time.Time
 	for attempt := 0; attempt < mfsShareLeaseAcquireRetries; attempt++ {
-		now := metav1.NewMicroTime(time.Now().UTC())
+		attemptTime := mfsLockNow()
+		now := metav1.NewMicroTime(attemptTime)
 		desired := &coordinationv1.Lease{
 			ObjectMeta: metav1.ObjectMeta{Name: leaseName},
 			Spec: coordinationv1.LeaseSpec{
@@ -139,10 +163,11 @@ func (d *fileSharesResourceProvider) acquireMFSShareLock(ctx context.Context, id
 		created, err := leaseClient.Create(ctx, desired, metav1.CreateOptions{})
 		if err == nil {
 			held = created
+			lastRenewTime = attemptTime
 			break
 		}
 		if !apierrors.IsAlreadyExists(err) {
-			return nil, mfsLeaseError(ctx, leaseName, errTarget, err)
+			return nil, nil, mfsLeaseError(ctx, leaseName, errTarget, err)
 		}
 
 		existing, getErr := leaseClient.Get(ctx, leaseName, metav1.GetOptions{})
@@ -150,14 +175,16 @@ func (d *fileSharesResourceProvider) acquireMFSShareLock(ctx context.Context, id
 			continue
 		}
 		if getErr != nil {
-			return nil, mfsLeaseError(ctx, leaseName, errTarget, getErr)
+			return nil, nil, mfsLeaseError(ctx, leaseName, errTarget, getErr)
 		}
 
 		holder := ptr.Deref(existing.Spec.HolderIdentity, "")
-		if holder != "" && !isMFSLeaseExpired(existing, time.Now().UTC()) {
-			return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
+		if holder != "" && !isMFSLeaseExpired(existing, mfsLockNow()) {
+			return nil, nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
 		}
 
+		attemptTime = mfsLockNow()
+		now = metav1.NewMicroTime(attemptTime)
 		next := existing.DeepCopy()
 		next.Spec.HolderIdentity = ptr.To(holderID)
 		next.Spec.LeaseDurationSeconds = ptr.To(ttl)
@@ -169,32 +196,42 @@ func (d *fileSharesResourceProvider) acquireMFSShareLock(ctx context.Context, id
 		updated, updErr := leaseClient.Update(ctx, next, metav1.UpdateOptions{})
 		if updErr == nil {
 			held = updated
+			lastRenewTime = attemptTime
 			break
 		}
 		if apierrors.IsConflict(updErr) {
-			return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
+			return nil, nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
 		}
 		if apierrors.IsNotFound(updErr) {
 			continue
 		}
-		return nil, mfsLeaseError(ctx, leaseName, errTarget, updErr)
+		return nil, nil, mfsLeaseError(ctx, leaseName, errTarget, updErr)
 	}
 
 	if held == nil {
-		return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
+		return nil, nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
 	}
 
 	releaseLocal = false
+	lockCtx, cancelLock := context.WithCancelCause(ctx)
 	renewCtx, stopRenew := context.WithCancel(context.Background())
 	renewDone := make(chan struct{})
-	go renewMFSShareLease(renewCtx, leaseClient, held, holderID, renewDone)
+	go renewMFSShareLease(renewCtx, cancelLock, leaseClient, held, holderID, ttl, lastRenewTime, renewDone)
 
-	return func() {
-		stopRenew()
-		<-renewDone
-		releaseMFSLease(leaseClient, leaseName, holderID)
-		d.volumeLocks.Release(lockKey)
-	}, nil
+	var once sync.Once
+	release := func() {
+		once.Do(func() {
+			stopRenew()
+			<-renewDone
+			lost := errors.Is(context.Cause(lockCtx), errMFSLeaseLost)
+			cancelLock(nil)
+			if !lost {
+				releaseMFSLease(leaseClient, leaseName, holderID)
+			}
+			d.volumeLocks.Release(lockKey)
+		})
+	}
+	return lockCtx, release, nil
 }
 
 func mfsLeaseError(ctx context.Context, leaseName, errTarget string, err error) error {
@@ -204,41 +241,72 @@ func mfsLeaseError(ctx context.Context, leaseName, errTarget string, err error) 
 	return status.Errorf(codes.Unavailable, "failed to acquire lock lease %s for %s: %v", leaseName, errTarget, err)
 }
 
-func renewMFSShareLease(ctx context.Context, leaseClient coordinationclientv1.LeaseInterface, current *coordinationv1.Lease, holderID string, done chan<- struct{}) {
+func renewMFSShareLease(
+	ctx context.Context,
+	cancelLock context.CancelCauseFunc,
+	leaseClient coordinationclientv1.LeaseInterface,
+	current *coordinationv1.Lease,
+	holderID string,
+	ttl int32,
+	lastRenewTime time.Time,
+	done chan<- struct{},
+) {
 	defer close(done)
 	ticker := time.NewTicker(mfsShareLeaseRenewInterval)
 	defer ticker.Stop()
+
+	ttlDuration := time.Duration(ttl) * time.Second
+	deadline := lastRenewTime.Add(ttlDuration)
+	expiryTimer := time.NewTimer(deadline.Sub(mfsLockNow()))
+	defer expiryTimer.Stop()
 
 	needsRefetch := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-expiryTimer.C:
+			klog.Warningf("lock lease %s held by %s exceeded local TTL, canceling operation", current.Name, holderID)
+			cancelLock(fmt.Errorf("%w: local TTL expired", errMFSLeaseLost))
+			return
 		case <-ticker.C:
+			if !mfsLockNow().Before(deadline) {
+				klog.Warningf("lock lease %s held by %s exceeded local TTL, canceling operation", current.Name, holderID)
+				cancelLock(fmt.Errorf("%w: local TTL expired", errMFSLeaseLost))
+				return
+			}
 			if needsRefetch {
-				cur, getErr := leaseClient.Get(ctx, current.Name, metav1.GetOptions{})
+				attemptCtx, cancelAttempt := context.WithDeadline(ctx, deadline)
+				cur, getErr := leaseClient.Get(attemptCtx, current.Name, metav1.GetOptions{})
+				cancelAttempt()
 				if getErr != nil {
 					if apierrors.IsNotFound(getErr) {
-						klog.Warningf("stopped renewing lock lease %s held by %s: %v", current.Name, holderID, getErr)
+						klog.Warningf("lock lease %s deleted while held by %s, canceling operation", current.Name, holderID)
+						cancelLock(fmt.Errorf("%w: %v", errMFSLeaseLost, getErr))
 						return
 					}
 					klog.V(4).Infof("transient error reading lock lease %s held by %s: %v", current.Name, holderID, getErr)
 					continue
 				}
-				if ptr.Deref(cur.Spec.HolderIdentity, "") != holderID {
-					klog.Warningf("stopped renewing lock lease %s: ownership transferred from %s to %s", current.Name, holderID, ptr.Deref(cur.Spec.HolderIdentity, ""))
+				if actualHolder := ptr.Deref(cur.Spec.HolderIdentity, ""); actualHolder != holderID {
+					klog.Warningf("lock lease %s transferred from %s to %s, canceling operation", current.Name, holderID, actualHolder)
+					cancelLock(fmt.Errorf("%w: ownership transferred to %s", errMFSLeaseLost, actualHolder))
 					return
 				}
 				current = cur
 				needsRefetch = false
 			}
+			attemptTime := mfsLockNow()
 			next := current.DeepCopy()
-			now := metav1.NewMicroTime(time.Now().UTC())
+			now := metav1.NewMicroTime(attemptTime)
 			next.Spec.RenewTime = &now
-			updated, err := leaseClient.Update(ctx, next, metav1.UpdateOptions{})
+			attemptCtx, cancelAttempt := context.WithDeadline(ctx, deadline)
+			updated, err := leaseClient.Update(attemptCtx, next, metav1.UpdateOptions{})
+			cancelAttempt()
 			if err != nil {
 				if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
-					klog.Warningf("stopped renewing lock lease %s held by %s: %v", current.Name, holderID, err)
+					klog.Warningf("lost lock lease %s held by %s (%v), canceling operation", current.Name, holderID, err)
+					cancelLock(fmt.Errorf("%w: %v", errMFSLeaseLost, err))
 					return
 				}
 				klog.V(4).Infof("transient error renewing lock lease %s held by %s: %v", current.Name, holderID, err)
@@ -246,6 +314,15 @@ func renewMFSShareLease(ctx context.Context, leaseClient coordinationclientv1.Le
 				continue
 			}
 			current = updated
+			lastRenewTime = attemptTime
+			deadline = lastRenewTime.Add(ttlDuration)
+			if !expiryTimer.Stop() {
+				select {
+				case <-expiryTimer.C:
+				default:
+				}
+			}
+			expiryTimer.Reset(deadline.Sub(mfsLockNow()))
 		}
 	}
 }

@@ -67,6 +67,8 @@ func getRuntimeClassForPod(ctx context.Context, kubeClient clientset.Interface, 
 	return ptr.Deref(pod.Spec.RuntimeClassName, ""), nil
 }
 
+const noNeedKubeConfig = "no-need-kubeconfig"
+
 // getCloudProvider get Azure Cloud Provider
 func getCloudProvider(ctx context.Context, kubeconfig, nodeID, secretName, secretNamespace, userAgent string, allowEmptyCloudConfig, enableWindowsHostProcess bool, kubeAPIQPS float64, kubeAPIBurst int) (*storage.AccountRepo, kubernetes.Interface, error) {
 	var (
@@ -79,7 +81,7 @@ func getCloudProvider(ctx context.Context, kubeconfig, nodeID, secretName, secre
 	repo := &storage.AccountRepo{}
 
 	// for sanity test: if kubeconfig is set as "no-need-kubeconfig", kubeClient will be nil
-	if kubeconfig == "no-need-kubeconfig" {
+	if kubeconfig == noNeedKubeConfig {
 		klog.V(2).Infof("kubeconfig is set as no-need-kubeconfig, kubeClient will be nil")
 	} else {
 		kubeCfg, err := getKubeConfig(kubeconfig, enableWindowsHostProcess)

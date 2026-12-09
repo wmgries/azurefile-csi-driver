@@ -251,6 +251,9 @@ func (d *fileSharesResourceProvider) deleteMFSPrivateEndpoint(ctx context.Contex
 			continue
 		}
 
+		if lockErr := checkMFSLockContext(ctx, id.String()); lockErr != nil {
+			return lockErr
+		}
 		klog.V(2).Infof("begin to delete %s", endpoint)
 		if err := client.Delete(ctx, endpoint.resourceGroup, endpoint.name); err != nil {
 			// The client waits for the operation, so this 404 can come from the status poll, not the resource. NRP's code

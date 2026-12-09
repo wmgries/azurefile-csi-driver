@@ -469,7 +469,7 @@ func (d *fileSharesResourceProvider) deleteVolume(ctx context.Context, req *csi.
 		return nil, err
 	}
 
-	releaseLock, err := d.acquireMFSShareLock(ctx, *id, volumeID)
+	lockCtx, releaseLock, err := d.acquireMFSShareLock(ctx, *id, volumeID)
 	if err != nil {
 		return nil, err
 	}
@@ -488,7 +488,10 @@ func (d *fileSharesResourceProvider) deleteVolume(ctx context.Context, req *csi.
 	if err != nil {
 		return nil, err
 	}
-	if err := d.deleteMFSFileShare(ctx, client, snapshotClient, *id); err != nil {
+	if err := d.deleteMFSFileShare(lockCtx, client, snapshotClient, *id); err != nil {
+		if lockErr := checkMFSLockContext(lockCtx, volumeID); lockErr != nil {
+			return nil, lockErr
+		}
 		return nil, err
 	}
 	return &csi.DeleteVolumeResponse{}, nil
@@ -503,6 +506,9 @@ func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, cli
 	if err != nil {
 		if isMFSNotFound(err) {
 			klog.V(2).Infof("file share(%s) does not exist, skip deleting", id)
+			if lockErr := checkMFSLockContext(ctx, id.String()); lockErr != nil {
+				return lockErr
+			}
 			// The file share can have been deleted outside the driver, and its private endpoint is then still there,
 			// so the private endpoint is still looked for.
 			return d.deleteMFSPrivateEndpoint(ctx, id, nil)
@@ -529,6 +535,9 @@ func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, cli
 			return err
 		}
 		if shareGone {
+			if lockErr := checkMFSLockContext(ctx, id.String()); lockErr != nil {
+				return lockErr
+			}
 			// The file share was deleted after the first read, and a file share with its name can be another one now,
 			// so no delete follows. Only the private endpoint is left, as for a file share that is gone at the first read.
 			klog.V(2).Infof("file share(%s) is gone, skip deleting", id)
@@ -536,12 +545,18 @@ func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, cli
 		}
 	}
 
+	if lockErr := checkMFSLockContext(ctx, id.String()); lockErr != nil {
+		return lockErr
+	}
 	// Differs from classic: the private endpoint of the file share is deleted with the file share. Classic never
 	// deletes a private endpoint, because one private endpoint serves every file share of a storage account.
 	if err := d.deleteMFSPrivateEndpoint(ctx, id, share); err != nil {
 		return err
 	}
 
+	if lockErr := checkMFSLockContext(ctx, id.String()); lockErr != nil {
+		return lockErr
+	}
 	klog.V(2).Infof("begin to delete file share(%s)", id)
 	start := time.Now()
 	// The service returns 204 for a file share that is gone. ARM returns 404 only when the resource group is gone.
@@ -916,7 +931,7 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 	// replicas (via Kubernetes Lease when kubeClient is configured) and within one process (via d.volumeLocks), so a
 	// delete cannot pass its check for snapshots while this call adds one. The loser returns Aborted, and the sidecar
 	// retries. Two creates of one volume exclude each other too.
-	releaseLock, err := d.acquireMFSShareLock(ctx, *shareID, sourceVolumeID)
+	lockCtx, releaseLock, err := d.acquireMFSShareLock(ctx, *shareID, sourceVolumeID)
 	if err != nil {
 		return nil, err
 	}
@@ -936,8 +951,11 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 	if err != nil {
 		return nil, err
 	}
-	share, err := shareClient.Get(ctx, shareID.ResourceGroup, shareID.Name)
+	share, err := shareClient.Get(lockCtx, shareID.ResourceGroup, shareID.Name)
 	if err != nil {
+		if lockErr := checkMFSLockContext(lockCtx, sourceVolumeID); lockErr != nil {
+			return nil, lockErr
+		}
 		return nil, toMFSStatusError(err, shareID.String())
 	}
 	if share == nil || share.Properties == nil {
@@ -952,23 +970,32 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 	}
 	// Only a missing snapshot leads to a create. A read that returns no error returns the snapshot, and a result that
 	// is empty is an error of the response, so that no PUT follows a read that did not say 404.
-	snapshot, err := snapshotClient.Get(ctx, shareID.ResourceGroup, shareID.Name, snapshotName)
+	snapshot, err := snapshotClient.Get(lockCtx, shareID.ResourceGroup, shareID.Name, snapshotName)
 	if err == nil {
 		klog.V(2).Infof("snapshot(%s) already exists", snapshotID)
 		return newMFSCreateSnapshotResponse(snapshot, *snapshotID, sourceVolumeID, sizeBytes)
 	}
 	if !isMFSNotFound(err) {
+		if lockErr := checkMFSLockContext(lockCtx, sourceVolumeID); lockErr != nil {
+			return nil, lockErr
+		}
 		return nil, toMFSStatusError(err, snapshotID.String())
 	}
 
+	if lockErr := checkMFSLockContext(lockCtx, sourceVolumeID); lockErr != nil {
+		return nil, lockErr
+	}
 	klog.V(2).Infof("begin to create snapshot(%s)", snapshotID)
 	start := time.Now()
 	// Differs from classic: the driver does not switch to the data plane when ARM throttles. The error is Unavailable,
 	// and the sidecar tries again.
-	snapshot, err = snapshotClient.CreateOrUpdate(ctx, shareID.ResourceGroup, shareID.Name, snapshotName, armfileshares.FileShareSnapshot{
+	snapshot, err = snapshotClient.CreateOrUpdate(lockCtx, shareID.ResourceGroup, shareID.Name, snapshotName, armfileshares.FileShareSnapshot{
 		Properties: &armfileshares.FileShareSnapshotProperties{InitiatorID: to.Ptr(shareID.String()), Metadata: metadata},
 	})
 	if err != nil {
+		if lockErr := checkMFSLockContext(lockCtx, sourceVolumeID); lockErr != nil {
+			return nil, lockErr
+		}
 		return nil, toMFSStatusError(err, snapshotID.String())
 	}
 	klog.V(2).Infof("created snapshot %s in %s", snapshotID, time.Since(start).Round(time.Millisecond))

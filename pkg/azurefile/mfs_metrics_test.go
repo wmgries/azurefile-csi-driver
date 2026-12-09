@@ -161,6 +161,7 @@ var _ = ginkgo.DescribeTable("the metrics of an RPC for a Microsoft.FileShares v
 	func(ctx context.Context, operation string, call func(ctx context.Context, d *Driver) error, expectedMessage string) {
 		d := NewFakeDriver()
 		d.enableMicrosoftFileShares = true
+		d.kubeconfig = noNeedKubeConfig
 		d.AddControllerServiceCapabilities([]csi.ControllerServiceCapability_RPC_Type{
 			csi.ControllerServiceCapability_RPC_CREATE_DELETE_VOLUME,
 			csi.ControllerServiceCapability_RPC_EXPAND_VOLUME,

@@ -60,6 +60,9 @@ func toMFSStatusError(err error, resourceID string) error {
 	if err == nil {
 		return nil
 	}
+	if errors.Is(err, errMFSLeaseLost) {
+		return newMFSStatusError(codes.Aborted, err.Error(), resourceID, "")
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return newMFSStatusError(codes.DeadlineExceeded, err.Error(), resourceID, "")
 	}
@@ -129,6 +132,8 @@ func newMFSNetworkError(err error, action, resource string, id MFSVolumeID) erro
 	errors.As(err, &respErr)
 
 	switch {
+	case errors.Is(err, errMFSLeaseLost):
+		return newMFSStatusError(codes.Aborted, message, id.String(), "")
 	case errors.Is(err, context.DeadlineExceeded):
 		return newMFSStatusError(codes.DeadlineExceeded, message, id.String(), "")
 	case errors.Is(err, retryrepectthrottled.ErrTooManyRequest):
