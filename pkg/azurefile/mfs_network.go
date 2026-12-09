@@ -102,6 +102,11 @@ func isOwnedMFSPrivateEndpoint(pe *armnetwork.PrivateEndpoint, id MFSVolumeID) b
 	if createdBy, found := findMFSTag(pe.Tags, consts.CreatedByTag); !found || createdBy != mfsCreatedByValue {
 		return false
 	}
+	if id.OwnerVolumeName != "" {
+		if owner, found := findMFSTag(pe.Tags, mfsVolumeNameTag); !found || owner != id.OwnerVolumeName {
+			return false
+		}
+	}
 	// The driver creates a private endpoint with a connection that needs no approval. A connection that needs
 	// approval is in ManualPrivateLinkServiceConnections, and the driver never creates one.
 	for _, connection := range pe.Properties.PrivateLinkServiceConnections {
@@ -520,9 +525,13 @@ func (d *fileSharesResourceProvider) ensureMFSPrivateEndpoint(ctx context.Contex
 	}
 	klog.V(2).Infof("begin to create %s in subnet %s of VNet %s in %s, for the file share in %s", what, network.subnetName, network.vnetName, location, opts.Location)
 	start := time.Now()
+	tags := map[string]*string{consts.CreatedByTag: ptr.To(mfsCreatedByValue)}
+	if id.OwnerVolumeName != "" {
+		tags[mfsVolumeNameTag] = ptr.To(id.OwnerVolumeName)
+	}
 	_, err = client.CreateOrUpdate(ctx, endpoint.resourceGroup, endpoint.name, armnetwork.PrivateEndpoint{
 		Location: ptr.To(location),
-		Tags:     map[string]*string{consts.CreatedByTag: ptr.To(mfsCreatedByValue)},
+		Tags:     tags,
 		Properties: &armnetwork.PrivateEndpointProperties{
 			Subnet: subnet,
 			PrivateLinkServiceConnections: []*armnetwork.PrivateLinkServiceConnection{{

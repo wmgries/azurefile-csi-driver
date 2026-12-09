@@ -107,9 +107,10 @@ func TestIsOwnedMFSPrivateEndpoint(t *testing.T) {
 	}
 
 	tests := []struct {
-		name string
-		pe   *armnetwork.PrivateEndpoint
-		want bool
+		name  string
+		owner string
+		pe    *armnetwork.PrivateEndpoint
+		want  bool
 	}{
 		{
 			name: "ID in another case",
@@ -123,6 +124,51 @@ func TestIsOwnedMFSPrivateEndpoint(t *testing.T) {
 			pe: &armnetwork.PrivateEndpoint{Tags: map[string]*string{"K8S-Azure-Created-By": to.Ptr("azure")},
 				Properties: &armnetwork.PrivateEndpointProperties{PrivateLinkServiceConnections: connection(id.String())}},
 			want: true,
+		},
+		{
+			name:  "legacy bare handle owns a volume-tagged PE",
+			owner: "",
+			pe: &armnetwork.PrivateEndpoint{
+				Tags:       map[string]*string{"k8s-azure-created-by": to.Ptr("azure"), mfsVolumeNameTag: to.Ptr("pvc-other")},
+				Properties: &armnetwork.PrivateEndpointProperties{PrivateLinkServiceConnections: connection(id.String())},
+			},
+			want: true,
+		},
+		{
+			name:  "owned handle with matching volume tag",
+			owner: "pvc-1234",
+			pe: &armnetwork.PrivateEndpoint{
+				Tags:       map[string]*string{"k8s-azure-created-by": to.Ptr("azure"), "K8S-Azure-CSI-Volume-Name": to.Ptr("pvc-1234")},
+				Properties: &armnetwork.PrivateEndpointProperties{PrivateLinkServiceConnections: connection(id.String())},
+			},
+			want: true,
+		},
+		{
+			name:  "owned handle with another volume tag",
+			owner: "pvc-1234",
+			pe: &armnetwork.PrivateEndpoint{
+				Tags:       map[string]*string{"k8s-azure-created-by": to.Ptr("azure"), mfsVolumeNameTag: to.Ptr("pvc-other")},
+				Properties: &armnetwork.PrivateEndpointProperties{PrivateLinkServiceConnections: connection(id.String())},
+			},
+			want: false,
+		},
+		{
+			name:  "owned handle with tag value in another case",
+			owner: "pvc-1234",
+			pe: &armnetwork.PrivateEndpoint{
+				Tags:       map[string]*string{"k8s-azure-created-by": to.Ptr("azure"), mfsVolumeNameTag: to.Ptr("PVC-1234")},
+				Properties: &armnetwork.PrivateEndpointProperties{PrivateLinkServiceConnections: connection(id.String())},
+			},
+			want: false,
+		},
+		{
+			name:  "owned handle with missing volume tag",
+			owner: "pvc-1234",
+			pe: &armnetwork.PrivateEndpoint{
+				Tags:       createdBy,
+				Properties: &armnetwork.PrivateEndpointProperties{PrivateLinkServiceConnections: connection(id.String())},
+			},
+			want: false,
 		},
 		{
 			name: "no created-by tag",
@@ -161,9 +207,65 @@ func TestIsOwnedMFSPrivateEndpoint(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			assert.Equal(t, test.want, isOwnedMFSPrivateEndpoint(test.pe, id))
+			checkID := id
+			checkID.OwnerVolumeName = test.owner
+			assert.Equal(t, test.want, isOwnedMFSPrivateEndpoint(test.pe, checkID))
 		})
 	}
+}
+
+func TestEnsureMFSPrivateEndpoint_OwnerTag(t *testing.T) {
+	ctx := context.Background()
+	ctrl := gomock.NewController(t)
+	endpoints := mock_privateendpointclient.NewMockInterface(ctrl)
+	subnets := mock_subnetclient.NewMockInterface(ctrl)
+	factory := mock_azclient.NewMockClientFactory(ctrl)
+	factory.EXPECT().GetPrivateEndpointClient().Return(endpoints).AnyTimes()
+	factory.EXPECT().GetSubnetClient().Return(subnets).AnyTimes()
+
+	d := &fileSharesResourceProvider{Driver: NewFakeDriver()}
+	d.cloud = &storage.AccountRepo{NetworkClientFactory: factory}
+	d.cloud.SubscriptionID = "cloud-sub"
+	d.cloud.Location = "eastus2"
+	d.cloud.VnetResourceGroup = "vnet-rg"
+	d.cloud.VnetName = "cloud-vnet"
+
+	id := MFSVolumeID{SubscriptionID: "sub1", ResourceGroup: "rg1", Name: "share1", OwnerVolumeName: "pvc-1234"}
+	opts := &mfsCreateOptions{GeneratedShareName: true, Location: "eastus2", SubnetName: "sub-1"}
+	network := d.resolveMFSNetwork(opts)
+
+	// 1. New PE is tagged with mfsVolumeNameTag.
+	subnet := &armnetwork.Subnet{
+		Name:       to.Ptr("sub-1"),
+		Properties: &armnetwork.SubnetPropertiesFormat{PrivateEndpointNetworkPolicies: to.Ptr(armnetwork.VirtualNetworkPrivateEndpointNetworkPoliciesDisabled)},
+	}
+	var sent armnetwork.PrivateEndpoint
+	gomock.InOrder(
+		endpoints.EXPECT().Get(ctx, "vnet-rg", "share1-pe", nil).Return(nil, newTestARMError(http.StatusNotFound, "ResourceNotFound", "missing")),
+		subnets.EXPECT().Get(ctx, "vnet-rg", "cloud-vnet", "sub-1", nil).Return(subnet, nil),
+		endpoints.EXPECT().CreateOrUpdate(ctx, "vnet-rg", "share1-pe", gomock.Any()).DoAndReturn(
+			func(_ context.Context, _, _ string, pe armnetwork.PrivateEndpoint) (*armnetwork.PrivateEndpoint, error) {
+				sent = pe
+				return &pe, nil
+			}),
+	)
+	_, err := d.ensureMFSPrivateEndpoint(ctx, opts, network, id)
+	assert.NoError(t, err)
+	assert.Equal(t, map[string]*string{consts.CreatedByTag: to.Ptr("azure"), mfsVolumeNameTag: to.Ptr("pvc-1234")}, sent.Tags)
+
+	// 2. Existing PE tagged for another volume fails with FailedPrecondition and is not overwritten.
+	otherPE := &armnetwork.PrivateEndpoint{
+		Tags: map[string]*string{consts.CreatedByTag: to.Ptr("azure"), mfsVolumeNameTag: to.Ptr("pvc-other")},
+		Properties: &armnetwork.PrivateEndpointProperties{
+			ProvisioningState: to.Ptr(armnetwork.ProvisioningStateSucceeded),
+			PrivateLinkServiceConnections: []*armnetwork.PrivateLinkServiceConnection{{
+				Properties: &armnetwork.PrivateLinkServiceConnectionProperties{PrivateLinkServiceID: to.Ptr(id.String())},
+			}},
+		},
+	}
+	endpoints.EXPECT().Get(ctx, "vnet-rg", "share1-pe", nil).Return(otherPE, nil)
+	_, err = d.ensureMFSPrivateEndpoint(ctx, opts, network, id)
+	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 }
 
 func TestEnsureMFSPrivateDNS(t *testing.T) {

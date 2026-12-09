@@ -1463,6 +1463,36 @@ var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
 		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
 	})
 
+	// Regression for R2 #3: when share Get returns NotFound for an owned handle, DeleteVolume must only delete
+	// a candidate private endpoint whose mfsVolumeNameTag matches OwnerVolumeName.
+	ginkgo.DescribeTable("protects replacement or untagged private endpoints when share is NotFound for an owned handle",
+		func(ctx context.Context, peTags map[string]*string, expectDelete bool) {
+			expectShareClient()
+			expectSnapshotClient()
+			expectEndpointClient()
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(nil, notFound)
+			endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", "pvc-1234-pe", nil).Return(&armnetwork.PrivateEndpoint{
+				Tags: peTags,
+				Properties: &armnetwork.PrivateEndpointProperties{
+					PrivateLinkServiceConnections: []*armnetwork.PrivateLinkServiceConnection{
+						{Properties: &armnetwork.PrivateLinkServiceConnectionProperties{PrivateLinkServiceID: to.Ptr(handle)}},
+					},
+				},
+			}, nil)
+			if expectDelete {
+				endpointClient.EXPECT().Delete(gomock.Any(), "vnet-rg", "pvc-1234-pe").Return(nil)
+			}
+			endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", gomock.Not("pvc-1234-pe"), nil).Return(nil, notFound)
+
+			_, err := deleteVolume(ctx, handle+"#pvc-1234")
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			expectHandleUnlocked()
+		},
+		ginkgo.Entry("replacement PVC tag skips delete", map[string]*string{consts.CreatedByTag: to.Ptr("azure"), mfsVolumeNameTag: to.Ptr("pvc-other")}, false),
+		ginkgo.Entry("missing volume tag skips delete", map[string]*string{consts.CreatedByTag: to.Ptr("azure")}, false),
+		ginkgo.Entry("matching volume tag deletes PE", map[string]*string{consts.CreatedByTag: to.Ptr("azure"), mfsVolumeNameTag: to.Ptr("pvc-1234")}, true),
+	)
+
 	ginkgo.It("rejects a driver without the create and delete capability, and calls nothing", func(ctx context.Context) {
 		d.Cap = []*csi.ControllerServiceCapability{}
 
@@ -3148,7 +3178,7 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 		}
 		ownedEndpoint := func(name string) *armnetwork.PrivateEndpoint {
 			return &armnetwork.PrivateEndpoint{
-				Tags: map[string]*string{consts.CreatedByTag: to.Ptr("azure")},
+				Tags: map[string]*string{consts.CreatedByTag: to.Ptr("azure"), mfsVolumeNameTag: to.Ptr(volName)},
 				Properties: &armnetwork.PrivateEndpointProperties{
 					ProvisioningState: to.Ptr(armnetwork.ProvisioningStateSucceeded),
 					PrivateLinkServiceConnections: []*armnetwork.PrivateLinkServiceConnection{
@@ -3251,7 +3281,11 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			// the request turns off the public network access.
 			gomega.Expect(body.Properties.PublicAccessProperties).To(gomega.BeNil())
 			gomega.Expect(ptr.Deref(body.Properties.PublicNetworkAccess, "")).To(gomega.Equal(armfileshares.PublicNetworkAccessDisabled))
-			// The private endpoint connects to the file share that this call created.
+			// The private endpoint connects to the file share that this call created and carries its owner tag.
+			gomega.Expect(endpointBody.Tags).To(gomega.Equal(map[string]*string{
+				consts.CreatedByTag: to.Ptr("azure"),
+				mfsVolumeNameTag:    to.Ptr(volName),
+			}))
 			gomega.Expect(endpointBody.Properties.PrivateLinkServiceConnections).To(gomega.HaveLen(1))
 			gomega.Expect(ptr.Deref(endpointBody.Properties.PrivateLinkServiceConnections[0].Properties.PrivateLinkServiceID, "")).To(gomega.Equal(shareID(generatedName)))
 			gomega.Expect(resp.Volume.VolumeContext["server"]).To(gomega.Equal("fs-abc.z22.file.storage.azure.net"))
