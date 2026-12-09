@@ -160,6 +160,7 @@ var _ = ginkgo.Describe("ensureMFSFileShare", func() {
 				Protocol:               to.Ptr(armfileshares.ProtocolNFS),
 				ProvisionedStorageGiB:  to.Ptr(int32(32)),
 				ProvisioningState:      to.Ptr(armfileshares.FileShareProvisioningStateSucceeded),
+				NfsProtocolProperties:  &armfileshares.NfsProtocolProperties{EncryptionInTransitRequired: to.Ptr(armfileshares.EncryptionInTransitRequiredEnabled)},
 				PublicAccessProperties: allowed(subnets...),
 				HostName:               to.Ptr("fs-abc.z22.file.storage.azure.net"),
 				MountName:              to.Ptr("share"),
@@ -318,7 +319,29 @@ var _ = ginkgo.Describe("ensureMFSFileShare", func() {
 			share.Properties.PublicAccessProperties = allowed(strings.ToUpper(subnets[0]), subnets[1],
 				"/subscriptions/sub/resourceGroups/rg/providers/Microsoft.Network/virtualNetworks/vnet/subnets/extra")
 		}),
+		ginkgo.Entry("unset optional access settings accept server-defaulted values", func(share *armfileshares.FileShare) {
+			share.Properties.PublicNetworkAccess = to.Ptr(armfileshares.PublicNetworkAccessEnabled)
+			share.Properties.NfsProtocolProperties.RootSquash = to.Ptr(armfileshares.ShareRootSquashNoRootSquash)
+		}),
 	)
+
+	ginkgo.It("reuses an existing share when explicit access settings match case-insensitively", func() {
+		opts.EncryptInTransit = false
+		opts.PublicNetworkAccess = to.Ptr(armfileshares.PublicNetworkAccessDisabled)
+		opts.RootSquash = to.Ptr(armfileshares.ShareRootSquashAllSquash)
+		found := existing(func(share *armfileshares.FileShare) {
+			share.Properties.PublicNetworkAccess = to.Ptr(armfileshares.PublicNetworkAccess("disabled"))
+			share.Properties.NfsProtocolProperties = &armfileshares.NfsProtocolProperties{
+				EncryptionInTransitRequired: to.Ptr(armfileshares.EncryptionInTransitRequired("disabled")),
+				RootSquash:                  to.Ptr(armfileshares.ShareRootSquash("allsquash")),
+			}
+		})
+		client.EXPECT().Get(gomock.Any(), "rg", "share").Return(found, nil)
+
+		share, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(share).To(gomega.BeIdenticalTo(found))
+	})
 
 	// The GET of an existing file share can return no properties. Classic returns an error for it, and the driver does not
 	// send a PUT over a file share that it cannot check. The mocks have no PUT.
@@ -367,6 +390,56 @@ var _ = ginkgo.Describe("ensureMFSFileShare", func() {
 		}, "allowed subnets do not include "+subnets[0]),
 	)
 
+	// Regression for P1 #5: a retried CreateVolume must reject an existing share with weaker or mismatched
+	// access settings instead of silently adopting it.
+	ginkgo.DescribeTable("returns AlreadyExists when an existing ready share has mismatched access settings",
+		func(setOpts func(*mfsCreateOptions), modify func(*armfileshares.FileShare), expectedMessage string) {
+			if setOpts != nil {
+				setOpts(opts)
+			}
+			client.EXPECT().Get(gomock.Any(), "rg", "share").Return(existing(modify), nil)
+
+			_, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
+			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.AlreadyExists))
+			gomega.Expect(status.Convert(err).Message()).To(gomega.ContainSubstring(id.String()))
+			gomega.Expect(status.Convert(err).Message()).To(gomega.ContainSubstring(expectedMessage))
+		},
+		ginkgo.Entry("encryptionInTransit required but share is Disabled", nil, func(share *armfileshares.FileShare) {
+			share.Properties.NfsProtocolProperties.EncryptionInTransitRequired = to.Ptr(armfileshares.EncryptionInTransitRequiredDisabled)
+		}, `encryptionInTransitRequired "Disabled" is not "Enabled"`),
+		ginkgo.Entry("encryptionInTransit disabled but share is Enabled", func(o *mfsCreateOptions) {
+			o.EncryptInTransit = false
+		}, func(share *armfileshares.FileShare) {
+			share.Properties.NfsProtocolProperties.EncryptionInTransitRequired = to.Ptr(armfileshares.EncryptionInTransitRequiredEnabled)
+		}, `encryptionInTransitRequired "Enabled" is not "Disabled"`),
+		ginkgo.Entry("encryptionInTransit required but NfsProtocolProperties is nil", nil, func(share *armfileshares.FileShare) {
+			share.Properties.NfsProtocolProperties = nil
+		}, `encryptionInTransitRequired "" is not "Enabled"`),
+		ginkgo.Entry("encryptionInTransit required but EncryptionInTransitRequired is nil", nil, func(share *armfileshares.FileShare) {
+			share.Properties.NfsProtocolProperties.EncryptionInTransitRequired = nil
+		}, `encryptionInTransitRequired "" is not "Enabled"`),
+		ginkgo.Entry("publicNetworkAccess Disabled requested but share is Enabled", func(o *mfsCreateOptions) {
+			o.PublicNetworkAccess = to.Ptr(armfileshares.PublicNetworkAccessDisabled)
+		}, func(share *armfileshares.FileShare) {
+			share.Properties.PublicNetworkAccess = to.Ptr(armfileshares.PublicNetworkAccessEnabled)
+		}, `publicNetworkAccess "Enabled" is not "Disabled"`),
+		ginkgo.Entry("publicNetworkAccess Disabled requested but share field is nil", func(o *mfsCreateOptions) {
+			o.PublicNetworkAccess = to.Ptr(armfileshares.PublicNetworkAccessDisabled)
+		}, func(share *armfileshares.FileShare) {
+			share.Properties.PublicNetworkAccess = nil
+		}, `publicNetworkAccess "" is not "Disabled"`),
+		ginkgo.Entry("rootSquash AllSquash requested but share is NoRootSquash", func(o *mfsCreateOptions) {
+			o.RootSquash = to.Ptr(armfileshares.ShareRootSquashAllSquash)
+		}, func(share *armfileshares.FileShare) {
+			share.Properties.NfsProtocolProperties.RootSquash = to.Ptr(armfileshares.ShareRootSquashNoRootSquash)
+		}, `rootSquash "NoRootSquash" is not "AllSquash"`),
+		ginkgo.Entry("rootSquash AllSquash requested but RootSquash is nil", func(o *mfsCreateOptions) {
+			o.RootSquash = to.Ptr(armfileshares.ShareRootSquashAllSquash)
+		}, func(share *armfileshares.FileShare) {
+			share.Properties.NfsProtocolProperties.RootSquash = nil
+		}, `rootSquash "" is not "AllSquash"`),
+	)
+
 	// The retry sends the request again: its tags and subnets, and not the tags and subnets that the failed file share has.
 	ginkgo.DescribeTable("handles an owned file share that is not ready",
 		func(state *armfileshares.FileShareProvisioningState, clearFields bool, repairs bool) {
@@ -381,6 +454,8 @@ var _ = ginkgo.Describe("ensureMFSFileShare", func() {
 					share.Properties.Redundancy = nil
 					share.Properties.Protocol = nil
 					share.Properties.ProvisionedStorageGiB = nil
+					share.Properties.NfsProtocolProperties = nil
+					share.Properties.PublicNetworkAccess = to.Ptr(armfileshares.PublicNetworkAccessDisabled)
 				}
 			}), nil)
 			created := existing(nil)
@@ -3096,6 +3171,7 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			share.Properties.Redundancy = to.Ptr(armfileshares.RedundancyLocal)
 			share.Properties.Protocol = to.Ptr(armfileshares.ProtocolNFS)
 			share.Properties.ProvisioningState = to.Ptr(armfileshares.FileShareProvisioningStateSucceeded)
+			share.Properties.NfsProtocolProperties = &armfileshares.NfsProtocolProperties{EncryptionInTransitRequired: to.Ptr(armfileshares.EncryptionInTransitRequiredEnabled)}
 			if connected {
 				endpointID := "/subscriptions/cloud-sub/resourceGroups/vnet-rg/providers/Microsoft.Network/privateEndpoints/" + endpointOf(name)
 				share.Properties.PrivateEndpointConnections = []*armfileshares.PrivateEndpointConnection{

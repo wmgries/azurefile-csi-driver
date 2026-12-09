@@ -174,6 +174,32 @@ func checkExistingMFSFileShare(share *armfileshares.FileShare, id MFSVolumeID, o
 		if subnet := findMissingMFSSubnet(props, opts.AllowedSubnets); subnet != "" {
 			return false, status.Errorf(codes.AlreadyExists, "file share %s already exists, but its allowed subnets do not include %s", id, subnet)
 		}
+		wantEncrypt := armfileshares.EncryptionInTransitRequiredDisabled
+		if opts.EncryptInTransit {
+			wantEncrypt = armfileshares.EncryptionInTransitRequiredEnabled
+		}
+		var actualEncrypt armfileshares.EncryptionInTransitRequired
+		if props.NfsProtocolProperties != nil {
+			actualEncrypt = ptr.Deref(props.NfsProtocolProperties.EncryptionInTransitRequired, "")
+		}
+		if !strings.EqualFold(string(actualEncrypt), string(wantEncrypt)) {
+			return false, status.Errorf(codes.AlreadyExists, "file share %s already exists, but its encryptionInTransitRequired %q is not %q", id, actualEncrypt, wantEncrypt)
+		}
+		if opts.PublicNetworkAccess != nil {
+			actualPublic := ptr.Deref(props.PublicNetworkAccess, "")
+			if !strings.EqualFold(string(actualPublic), string(*opts.PublicNetworkAccess)) {
+				return false, status.Errorf(codes.AlreadyExists, "file share %s already exists, but its publicNetworkAccess %q is not %q", id, actualPublic, *opts.PublicNetworkAccess)
+			}
+		}
+		if opts.RootSquash != nil {
+			var actualSquash armfileshares.ShareRootSquash
+			if props.NfsProtocolProperties != nil {
+				actualSquash = ptr.Deref(props.NfsProtocolProperties.RootSquash, "")
+			}
+			if !strings.EqualFold(string(actualSquash), string(*opts.RootSquash)) {
+				return false, status.Errorf(codes.AlreadyExists, "file share %s already exists, but its rootSquash %q is not %q", id, actualSquash, *opts.RootSquash)
+			}
+		}
 		return true, nil
 	}
 	// An operation of an earlier attempt can still run, and the state can be empty. The sidecar retries.
