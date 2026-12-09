@@ -237,10 +237,9 @@ var _ = ginkgo.Describe("ensureMFSFileShare", func() {
 			},
 		}, created)
 
-		share, wasCreated, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
+		share, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(share).To(gomega.BeIdenticalTo(created))
-		gomega.Expect(wasCreated).To(gomega.BeTrue())
 	})
 
 	// The error of the client for a throttled call is not an ARM error, and it must not look like a missing file share.
@@ -249,9 +248,8 @@ var _ = ginkgo.Describe("ensureMFSFileShare", func() {
 		func(getErr error, expected error) {
 			client.EXPECT().Get(gomock.Any(), "rg", "share").Return(nil, getErr)
 
-			_, wasCreated, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
+			_, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
 			gomega.Expect(err).To(gomega.Equal(expected))
-			gomega.Expect(wasCreated).To(gomega.BeFalse())
 		},
 		ginkgo.Entry("an ARM error", newTestARMError(http.StatusForbidden, "AuthorizationFailed", "The client does not have authorization."),
 			status.Error(codes.PermissionDenied, "The client does not have authorization. File share "+id.String()+". Assign a role that includes Microsoft.FileShares/fileShares/* on that scope.")),
@@ -272,10 +270,9 @@ var _ = ginkgo.Describe("ensureMFSFileShare", func() {
 		client.EXPECT().Get(gomock.Any(), "rg", "share").Return(nil, fmt.Errorf("get failed: %w", notFound))
 		client.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "share", gomock.Any()).Return(created, nil)
 
-		share, wasCreated, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
+		share, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
 		gomega.Expect(share).To(gomega.BeIdenticalTo(created))
-		gomega.Expect(wasCreated).To(gomega.BeTrue())
 	})
 
 	ginkgo.It("returns the mapped error when the create fails", func() {
@@ -283,77 +280,33 @@ var _ = ginkgo.Describe("ensureMFSFileShare", func() {
 		client.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "share", gomock.Any()).
 			Return(nil, newTestARMError(http.StatusConflict, "-2131750909", "Maximum number of FileShare resources in a subscription has been exceeded."))
 
-		// A PUT with an error can have created the file share, and the driver cannot tell, so it does not report it.
-		_, wasCreated, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
+		_, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
 		gomega.Expect(err).To(gomega.Equal(status.Error(codes.ResourceExhausted,
 			"Maximum number of FileShare resources in a subscription has been exceeded. File share "+id.String()+". Delete file shares that are not used, or use another subscription.")))
-		gomega.Expect(wasCreated).To(gomega.BeFalse())
 	})
 
-	// The PUT succeeded, so the file share exists and the caller must be able to clean it up, with or without
-	// properties. The result is not an error, and the caller checks the properties.
-	ginkgo.DescribeTable("reports a file share that the PUT created, and that has no properties, as created without an error",
+	// The PUT succeeded, so the file share exists; the result is not an error, and the caller checks the properties.
+	ginkgo.DescribeTable("returns a file share that the PUT created, and that has no properties, without an error",
 		func(result *armfileshares.FileShare) {
 			client.EXPECT().Get(gomock.Any(), "rg", "share").Return(nil, notFound)
 			client.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "share", gomock.Any()).Return(result, nil)
 
-			share, wasCreated, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
+			share, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(share).To(gomega.BeIdenticalTo(result))
-			gomega.Expect(wasCreated).To(gomega.BeTrue())
 		},
 		ginkgo.Entry("a nil result", nil),
 		ginkgo.Entry("a result with no properties", &armfileshares.FileShare{}),
 	)
-
-	// The call returns the error of the PUT and reports no created file share, whatever the cleanup did.
-	ginkgo.It("deletes the Failed file share that a failed PUT left", func() {
-		opts.GeneratedShareName = true
-		failed := existing(func(share *armfileshares.FileShare) {
-			share.Properties.ProvisioningState = to.Ptr(armfileshares.FileShareProvisioningStateFailed)
-		})
-		gomock.InOrder(
-			client.EXPECT().Get(gomock.Any(), "rg", "share").Return(nil, notFound),
-			client.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "share", gomock.Any()).
-				Return(nil, newTestARMError(http.StatusConflict, "-2131750909", "Maximum number of FileShare resources in a subscription has been exceeded.")),
-			client.EXPECT().Get(gomock.Any(), "rg", "share").Return(failed, nil),
-			client.EXPECT().Delete(gomock.Any(), "rg", "share").Return(nil),
-		)
-
-		_, wasCreated, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
-		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.ResourceExhausted))
-		gomega.Expect(wasCreated).To(gomega.BeFalse())
-	})
-
-	// The provisioner sends a canceled request again, and the retry repairs the file share that the PUT left, so the call
-	// keeps it. The mocks have no read after the PUT, so a cleanup fails the test.
-	ginkgo.It("keeps the file share that a failed PUT left when the context of the request is done", func() {
-		opts.GeneratedShareName = true
-		requestCtx, cancel := context.WithCancel(context.Background())
-		gomock.InOrder(
-			client.EXPECT().Get(gomock.Any(), "rg", "share").Return(nil, notFound),
-			client.EXPECT().CreateOrUpdate(gomock.Any(), "rg", "share", gomock.Any()).DoAndReturn(
-				func(context.Context, string, string, armfileshares.FileShare) (*armfileshares.FileShare, error) {
-					cancel()
-					return nil, context.Canceled
-				}),
-		)
-
-		_, wasCreated, err := provider.ensureMFSFileShare(requestCtx, client, id, opts, volName)
-		gomega.Expect(err).To(gomega.HaveOccurred())
-		gomega.Expect(wasCreated).To(gomega.BeFalse())
-	})
 
 	ginkgo.DescribeTable("uses an existing file share without a create",
 		func(modify func(*armfileshares.FileShare)) {
 			found := existing(modify)
 			client.EXPECT().Get(gomock.Any(), "rg", "share").Return(found, nil)
 
-			// The file share was ready before this call, so an earlier call can have returned it as a volume.
-			share, wasCreated, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
+			share, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(share).To(gomega.BeIdenticalTo(found))
-			gomega.Expect(wasCreated).To(gomega.BeFalse())
 		},
 		ginkgo.Entry("tag name in another case", func(share *armfileshares.FileShare) {
 			share.Tags = map[string]*string{"K8S-AZURE-CSI-VOLUME-NAME": to.Ptr(volName)}
@@ -372,21 +325,18 @@ var _ = ginkgo.Describe("ensureMFSFileShare", func() {
 	ginkgo.It("returns Internal for an existing file share with no properties, without a PUT", func() {
 		client.EXPECT().Get(gomock.Any(), "rg", "share").Return(&armfileshares.FileShare{}, nil)
 
-		_, wasCreated, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
+		_, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
 		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "file share "+id.String()+" has no properties")))
-		gomega.Expect(wasCreated).To(gomega.BeFalse())
 	})
 
 	ginkgo.DescribeTable("returns AlreadyExists for an existing file share that the request cannot use, without a create",
 		func(modify func(*armfileshares.FileShare), expectedMessage string) {
 			client.EXPECT().Get(gomock.Any(), "rg", "share").Return(existing(modify), nil)
 
-			// A file share that the request cannot use is not the driver's to clean up.
-			_, wasCreated, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
+			_, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
 			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.AlreadyExists))
 			gomega.Expect(status.Convert(err).Message()).To(gomega.ContainSubstring(id.String()))
 			gomega.Expect(status.Convert(err).Message()).To(gomega.ContainSubstring(expectedMessage))
-			gomega.Expect(wasCreated).To(gomega.BeFalse())
 		},
 		// The file share is failed, so a check that runs after the retry decision would create it over the other volume's.
 		// The whole message is the one of the functional spec, with its remediation.
@@ -418,16 +368,20 @@ var _ = ginkgo.Describe("ensureMFSFileShare", func() {
 	)
 
 	// The retry sends the request again: its tags and subnets, and not the tags and subnets that the failed file share has.
-	// The file share existed, so the driver cannot tell whether an earlier call returned it as a volume, and a repair
-	// does not make it created.
 	ginkgo.DescribeTable("handles an owned file share that is not ready",
-		func(state *armfileshares.FileShareProvisioningState, repairs bool) {
+		func(state *armfileshares.FileShareProvisioningState, clearFields bool, repairs bool) {
 			opts.Tags = map[string]string{"team": "new"}
 			client.EXPECT().Get(gomock.Any(), "rg", "share").Return(existing(func(share *armfileshares.FileShare) {
 				share.Tags["team"] = to.Ptr("old")
 				share.Properties.ProvisioningState = state
 				// A file share that is not ready is not checked for subnets. A new create sets them.
 				share.Properties.PublicAccessProperties = nil
+				if clearFields {
+					share.Properties.MediaTier = nil
+					share.Properties.Redundancy = nil
+					share.Properties.Protocol = nil
+					share.Properties.ProvisionedStorageGiB = nil
+				}
 			}), nil)
 			created := existing(nil)
 			if repairs {
@@ -453,8 +407,7 @@ var _ = ginkgo.Describe("ensureMFSFileShare", func() {
 				}, created)
 			}
 
-			share, wasCreated, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
-			gomega.Expect(wasCreated).To(gomega.BeFalse())
+			share, err := provider.ensureMFSFileShare(context.Background(), client, id, opts, volName)
 			if repairs {
 				gomega.Expect(err).NotTo(gomega.HaveOccurred())
 				gomega.Expect(share).To(gomega.BeIdenticalTo(created))
@@ -463,11 +416,13 @@ var _ = ginkgo.Describe("ensureMFSFileShare", func() {
 			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Aborted))
 			gomega.Expect(status.Convert(err).Message()).To(gomega.ContainSubstring("is being provisioned"))
 		},
-		ginkgo.Entry("still being provisioned", to.Ptr(armfileshares.FileShareProvisioningStateProvisioning), false),
+		ginkgo.Entry("still being provisioned", to.Ptr(armfileshares.FileShareProvisioningStateProvisioning), false, false),
 		// The state can be empty, and the driver cannot tell that the operation ended, so the sidecar retries.
-		ginkgo.Entry("no state", nil, false),
-		ginkgo.Entry("failed", to.Ptr(armfileshares.FileShareProvisioningStateFailed), true),
-		ginkgo.Entry("canceled", to.Ptr(armfileshares.FileShareProvisioningStateCanceled), true),
+		ginkgo.Entry("no state", nil, false, false),
+		ginkgo.Entry("failed", to.Ptr(armfileshares.FileShareProvisioningStateFailed), false, true),
+		ginkgo.Entry("canceled", to.Ptr(armfileshares.FileShareProvisioningStateCanceled), false, true),
+		ginkgo.Entry("failed with partial zeroed properties", to.Ptr(armfileshares.FileShareProvisioningStateFailed), true, true),
+		ginkgo.Entry("canceled with partial zeroed properties", to.Ptr(armfileshares.FileShareProvisioningStateCanceled), true, true),
 	)
 })
 
@@ -2860,34 +2815,25 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			gomega.Expect(resp.Volume.CapacityBytes).To(gomega.Equal(32 * gib))
 		})
 
-		// A failure after the file share exists deletes a file share with a name that the driver generated, and leaves one
-		// with a name that the StorageClass set. The mock has no other call, so a delete of the second one fails the test.
-		ginkgo.DescribeTable("fails when the file share has no host name or mount name, and cleans up a generated name",
-			func(ctx context.Context, modify func(*armfileshares.FileShareProperties), parameters map[string]string, name string, cleanedUp bool) {
+		// A failure after the file share exists leaves the share for retry/reconciliation (P1 #2).
+		ginkgo.DescribeTable("fails when the file share has no host name or mount name, without deleting the share",
+			func(ctx context.Context, modify func(*armfileshares.FileShareProperties), parameters map[string]string, name string) {
 				expectClient("cloud-sub")
 				expectSubnets()
 				shareClient.EXPECT().Get(gomock.Any(), "cloud-rg", name).Return(nil, notFound)
 				done := created(32)
 				modify(done.Properties)
 				shareClient.EXPECT().CreateOrUpdate(gomock.Any(), "cloud-rg", name, gomock.Any()).Return(done, nil)
-				if cleanedUp {
-					gomock.InOrder(
-						shareClient.EXPECT().Get(gomock.Any(), "cloud-rg", name).Return(&armfileshares.FileShare{
-							Tags: map[string]*string{consts.CreatedByTag: to.Ptr("azure"), mfsVolumeNameTag: to.Ptr(volName)},
-						}, nil),
-						shareClient.EXPECT().Delete(gomock.Any(), "cloud-rg", name).Return(nil),
-					)
-				}
 
 				_, err := d.CreateVolume(ctx, newRequest(volName, parameters))
 				gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal,
 					"file share /subscriptions/cloud-sub/resourceGroups/cloud-rg/providers/Microsoft.FileShares/fileShares/"+name+" has no hostName or mountName")))
 				expectNameUnlocked()
 			},
-			ginkgo.Entry("no host name", func(properties *armfileshares.FileShareProperties) { properties.HostName = nil }, nil, shareName, true),
-			ginkgo.Entry("no mount name", func(properties *armfileshares.FileShareProperties) { properties.MountName = to.Ptr("") }, nil, shareName, true),
+			ginkgo.Entry("no host name", func(properties *armfileshares.FileShareProperties) { properties.HostName = nil }, nil, shareName),
+			ginkgo.Entry("no mount name", func(properties *armfileshares.FileShareProperties) { properties.MountName = to.Ptr("") }, nil, shareName),
 			ginkgo.Entry("no host name, and the StorageClass sets the name", func(properties *armfileshares.FileShareProperties) { properties.HostName = nil },
-				map[string]string{"shareName": "my-share"}, "my-share", false),
+				map[string]string{"shareName": "my-share"}, "my-share"),
 		)
 
 		// The mocks have no expectation, so a call to Azure fails the test. When the lock of the volume name is held, a
@@ -3037,15 +2983,6 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			otherTarget   = "/subscriptions/cloud-sub/resourceGroups/cloud-rg/providers/Microsoft.Storage/storageAccounts/other"
 		)
 		forbidden := newTestARMError(http.StatusForbidden, "AuthorizationFailed", "The client does not have authorization to perform the action.")
-		// The cleanup gets a context of its own, with a deadline of 5 minutes, and not the 2 minutes of classic. The test
-		// starts the clock before the request, so the deadline is no earlier than 5 minutes after that, and no later than 5
-		// minutes after the moment of the call. A request that was canceled must not cancel the cleanup, and a context with
-		// no deadline could wait forever. The number is not the constant of the driver, so changing the constant fails.
-		var started time.Time
-		cleanupCtx := gomock.Cond(func(c context.Context) bool {
-			deadline, ok := c.Deadline()
-			return c.Err() == nil && ok && !deadline.Before(started.Add(5*time.Minute)) && !deadline.After(time.Now().Add(5*time.Minute))
-		})
 
 		var zoneClient *mock_privatezoneclient.MockInterface
 		var linkClient *mock_virtualnetworklinkclient.MockInterface
@@ -3128,7 +3065,6 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			}, nil).Times(reads)
 		}
 		ginkgo.BeforeEach(func() {
-			started = time.Now()
 			zoneClient = mock_privatezoneclient.NewMockInterface(ctrl)
 			linkClient = mock_virtualnetworklinkclient.NewMockInterface(ctrl)
 			endpointClient = mock_privateendpointclient.NewMockInterface(ctrl)
@@ -3270,10 +3206,9 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 		})
 
 		// The private endpoint with the name connects to another resource, so the driver does not change it, and fails with
-		// FailedPrecondition. The file share exists by then, and the cleanup rules decide about it. The mock of the private
-		// endpoint client has no update or delete, so a change fails the test.
-		ginkgo.DescribeTable("does not change a private endpoint of another resource, and applies the cleanup rules to the file share",
-			func(ctx context.Context, parameters map[string]string, name string, cleanedUp bool) {
+		// FailedPrecondition without deleting the file share.
+		ginkgo.DescribeTable("does not change a private endpoint of another resource, and leaves the file share",
+			func(ctx context.Context, parameters map[string]string, name string) {
 				expectDNSExists(1)
 				gomock.InOrder(
 					shareClient.EXPECT().Get(gomock.Any(), "cloud-rg", name).Return(nil, notFound),
@@ -3282,12 +3217,6 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 				conflicting := ownedEndpoint(name)
 				conflicting.Properties.PrivateLinkServiceConnections[0].Properties.PrivateLinkServiceID = to.Ptr(otherTarget)
 				endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", endpointOf(name), nil).Return(conflicting, nil)
-				if cleanedUp {
-					gomock.InOrder(
-						shareClient.EXPECT().Get(cleanupCtx, "cloud-rg", name).Return(existing(name, false), nil),
-						shareClient.EXPECT().Delete(cleanupCtx, "cloud-rg", name).Return(nil),
-					)
-				}
 
 				_, err := d.CreateVolume(ctx, newRequest(parameters))
 				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.FailedPrecondition))
@@ -3296,8 +3225,8 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 						": the driver did not change it, delete or rename that private endpoint"))
 				expectNameUnlocked()
 			},
-			ginkgo.Entry("a generated name, so the file share is deleted", nil, generatedName, true),
-			ginkgo.Entry("a name of the StorageClass, so the file share stays", map[string]string{"shareName": fixedName}, fixedName, false),
+			ginkgo.Entry("a generated name", nil, generatedName),
+			ginkgo.Entry("a name of the StorageClass", map[string]string{"shareName": fixedName}, fixedName),
 		)
 
 		// networkFailure is the error of a step that failed with the forbidden error, for the file share of name.
@@ -3354,20 +3283,6 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			}
 			return endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", endpointOf(name), nil).Return(found, nil)
 		}
-		// cleanup is the cleanup of a generated name: the read of the file share, the read and the delete of the private
-		// endpoint that its connection names, and then the delete of the file share when the private endpoint is gone.
-		cleanup := func(name string, endpointDelete error) []any {
-			calls := []any{
-				shareClient.EXPECT().Get(cleanupCtx, "cloud-rg", name).Return(existing(name, true), nil),
-				endpointClient.EXPECT().Get(cleanupCtx, "vnet-rg", endpointOf(name), nil).Return(ownedEndpoint(name), nil),
-				endpointClient.EXPECT().Delete(cleanupCtx, "vnet-rg", endpointOf(name)).Return(endpointDelete),
-			}
-			if endpointDelete == nil {
-				calls = append(calls, shareClient.EXPECT().Delete(cleanupCtx, "cloud-rg", name).Return(nil))
-			}
-			return calls
-		}
-		locked := newTestARMError(http.StatusConflict, "ScopeLocked", "The private endpoint is locked.")
 		// finish sends the request twice, and expects the error of the first, and the volume from the second.
 		finish := func(ctx, firstCtx context.Context, parameters map[string]string, name string, firstErr error) {
 			_, err := d.CreateVolume(firstCtx, newRequest(parameters))
@@ -3379,6 +3294,15 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			gomega.Expect(resp.Volume.VolumeId).To(gomega.Equal(shareID(name) + "#" + volName))
 			expectNameUnlocked()
 		}
+
+		ginkgo.It("a generated name, and the private endpoint fails: no cleanup, and the retry finishes the network steps", func(ctx context.Context) {
+			gomock.InOrder(slices.Concat(
+				newShare(generatedName), []any{putEndpoint(generatedName, forbidden)},
+				oldShare(generatedName, false), []any{readEndpoint(generatedName, nil), subnetRead(), putEndpoint(generatedName, nil), putGroup(generatedName, nil)},
+			)...)
+
+			finish(ctx, ctx, nil, generatedName, endpointFailure(generatedName))
+		})
 
 		ginkgo.It("a name of the StorageClass, and the private endpoint fails: no cleanup, and the retry finishes the network steps", func(ctx context.Context) {
 			parameters := map[string]string{"shareName": fixedName}
@@ -3400,21 +3324,17 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			finish(ctx, ctx, parameters, fixedName, groupFailure(fixedName))
 		})
 
-		// The private endpoint is the one that the cleanup could not delete, so the file share stays, with its connection,
-		// and the retry finds both.
-		ginkgo.It("a generated name, the DNS zone group fails, and the cleanup fails too: the retry uses what is left", func(ctx context.Context) {
+		ginkgo.It("a generated name, and the DNS zone group fails: no cleanup, and the retry writes the group", func(ctx context.Context) {
 			gomock.InOrder(slices.Concat(
 				newShare(generatedName), []any{putEndpoint(generatedName, nil), putGroup(generatedName, forbidden)},
-				cleanup(generatedName, locked),
 				oldShare(generatedName, true), []any{readEndpoint(generatedName, ownedEndpoint(generatedName)), putGroup(generatedName, nil)},
 			)...)
 
 			finish(ctx, ctx, nil, generatedName, groupFailure(generatedName))
 		})
 
-		// The lock of the file share covers the steps after the file share, and the cleanup that follows a failure in one of
-		// them, so a retry cannot find the private endpoint half deleted. The key is a literal, in lower case.
-		ginkgo.It("a generated name, and the DNS zone group fails: the lock of the file share is held until the cleanup is done", func(ctx context.Context) {
+		// The lock of the file share covers the network steps and is released on failure.
+		ginkgo.It("a generated name, and the DNS zone group fails: the lock of the file share is held through the group PUT and released", func(ctx context.Context) {
 			const lockKey = "/subscriptions/cloud-sub/resourcegroups/cloud-rg/providers/microsoft.fileshares/fileshares/pvcn-1234"
 			held := func() bool {
 				if d.volumeLocks.TryAcquire(lockKey) {
@@ -3423,31 +3343,19 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 				}
 				return true
 			}
-			heldAtGroup, heldAtDelete := false, false
+			heldAtGroup := false
 			failGroup := groupClient.EXPECT().CreateOrUpdate(gomock.Any(), "vnet-rg", endpointOf(generatedName), "default", gomock.Any()).DoAndReturn(
 				func(context.Context, string, string, string, armnetwork.PrivateDNSZoneGroup) (*armnetwork.PrivateDNSZoneGroup, error) {
 					heldAtGroup = held()
 					return nil, forbidden
 				})
-			deleteShare := shareClient.EXPECT().Delete(cleanupCtx, "cloud-rg", generatedName).DoAndReturn(
-				func(context.Context, string, string) error {
-					heldAtDelete = held()
-					return nil
-				})
 			gomock.InOrder(slices.Concat(
 				newShare(generatedName), []any{putEndpoint(generatedName, nil), failGroup},
-				[]any{
-					shareClient.EXPECT().Get(cleanupCtx, "cloud-rg", generatedName).Return(existing(generatedName, true), nil),
-					endpointClient.EXPECT().Get(cleanupCtx, "vnet-rg", endpointOf(generatedName), nil).Return(ownedEndpoint(generatedName), nil),
-					endpointClient.EXPECT().Delete(cleanupCtx, "vnet-rg", endpointOf(generatedName)).Return(nil),
-					deleteShare,
-				},
 			)...)
 
 			_, err := d.CreateVolume(ctx, newRequest(nil))
 			gomega.Expect(err).To(gomega.Equal(groupFailure(generatedName)))
 			gomega.Expect(heldAtGroup).To(gomega.BeTrue())
-			gomega.Expect(heldAtDelete).To(gomega.BeTrue())
 			gomega.Expect(held()).To(gomega.BeFalse())
 		})
 
@@ -3576,164 +3484,17 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 					"The client does not have authorization to perform the action. File share "+shareID(name)+
 						". Assign a role that includes Microsoft.FileShares/fileShares/* on that scope.")
 			}
-			// leftBehind is the file share that the failed PUT left: owned by the volume, with the given state and owner.
-			leftBehind := func(name string, state armfileshares.FileShareProvisioningState, owner string) *armfileshares.FileShare {
-				share := existing(name, false)
-				share.Properties.ProvisioningState = to.Ptr(state)
-				share.Tags[mfsVolumeNameTag] = to.Ptr(owner)
-				return share
-			}
-			failedPut := func(name string) []any {
-				return []any{
-					shareClient.EXPECT().Get(gomock.Any(), "cloud-rg", name).Return(nil, notFound),
-					shareClient.EXPECT().CreateOrUpdate(gomock.Any(), "cloud-rg", name, gomock.Any()).Return(nil, forbidden),
-				}
-			}
 
-			ginkgo.It("does nothing more when the file share does not exist", func(ctx context.Context) {
-				expectDNSExists(1)
-				gomock.InOrder(append(failedPut(generatedName),
-					shareClient.EXPECT().Get(cleanupCtx, "cloud-rg", generatedName).Return(nil, notFound))...)
-
-				_, err := d.CreateVolume(ctx, newRequest(nil))
-				gomega.Expect(err).To(gomega.Equal(putError(generatedName)))
-				expectNameUnlocked()
-			})
-
-			// The cleanup reads the file share once and deletes it with one DELETE, so there is no second read that could
-			// show another state. The file share has no private endpoint yet, so the mocks have no private endpoint call.
-			// Canceled is a final state, as Failed is, and the driver treats both the same when it repairs a file share.
-			ginkgo.DescribeTable("deletes a file share that is in a final failed state and owned by the volume",
-				func(ctx context.Context, state armfileshares.FileShareProvisioningState) {
-					expectDNSExists(1)
-					left := leftBehind(generatedName, state, volName)
-					gomock.InOrder(append(failedPut(generatedName),
-						shareClient.EXPECT().Get(cleanupCtx, "cloud-rg", generatedName).Return(left, nil),
-						shareClient.EXPECT().Delete(cleanupCtx, "cloud-rg", generatedName).Return(nil))...)
-
-					_, err := d.CreateVolume(ctx, newRequest(nil))
-					gomega.Expect(err).To(gomega.Equal(putError(generatedName)))
-					expectNameUnlocked()
-				},
-				ginkgo.Entry("Failed", armfileshares.FileShareProvisioningStateFailed),
-				ginkgo.Entry("Canceled", armfileshares.FileShareProvisioningStateCanceled),
-			)
-
-			// The cleanup of a failed PUT runs under the lock of the file share, so a retry of the same file share cannot find
-			// the file share between the read of the cleanup and its delete. The key is a literal, in lower case.
-			ginkgo.It("holds the lock of the file share while it deletes the file share that the PUT left", func(ctx context.Context) {
-				const lockKey = "/subscriptions/cloud-sub/resourcegroups/cloud-rg/providers/microsoft.fileshares/fileshares/pvcn-1234"
-				held := func() bool {
-					if d.volumeLocks.TryAcquire(lockKey) {
-						d.volumeLocks.Release(lockKey)
-						return false
-					}
-					return true
-				}
-				expectDNSExists(1)
-				heldAtRead, heldAtDelete := false, false
-				failed := leftBehind(generatedName, armfileshares.FileShareProvisioningStateFailed, volName)
-				gomock.InOrder(append(failedPut(generatedName),
-					shareClient.EXPECT().Get(cleanupCtx, "cloud-rg", generatedName).DoAndReturn(
-						func(context.Context, string, string) (*armfileshares.FileShare, error) {
-							heldAtRead = held()
-							return failed, nil
-						}),
-					shareClient.EXPECT().Delete(cleanupCtx, "cloud-rg", generatedName).DoAndReturn(
-						func(context.Context, string, string) error {
-							heldAtDelete = held()
-							return nil
-						}))...)
-
-				_, err := d.CreateVolume(ctx, newRequest(nil))
-				gomega.Expect(err).To(gomega.Equal(putError(generatedName)))
-				gomega.Expect(heldAtRead).To(gomega.BeTrue())
-				gomega.Expect(heldAtDelete).To(gomega.BeTrue())
-				gomega.Expect(held()).To(gomega.BeFalse())
-			})
-
-			// A request that was canceled is a likely reason for the failure. The provisioner sends the request again, and the
-			// retry repairs the file share that the PUT left, as in the specs of a file share in a failed state, so the driver
-			// does not read or delete it. The mocks have no call after the PUT, so a read or a delete fails the test.
-			ginkgo.It("does not look for the file share to delete when the request was canceled", func(ctx context.Context) {
-				attemptCtx, cancelAttempt := context.WithCancel(ctx)
-				defer cancelAttempt()
+			// Regression for P1 #2: a failed PUT must not read or delete the share afterward, even for a generated name.
+			ginkgo.It("does not read or delete the file share after a failed PUT, even for a generated name", func(ctx context.Context) {
 				expectDNSExists(1)
 				gomock.InOrder(
 					shareClient.EXPECT().Get(gomock.Any(), "cloud-rg", generatedName).Return(nil, notFound),
-					shareClient.EXPECT().CreateOrUpdate(gomock.Any(), "cloud-rg", generatedName, gomock.Any()).DoAndReturn(
-						func(context.Context, string, string, armfileshares.FileShare) (*armfileshares.FileShare, error) {
-							cancelAttempt()
-							return nil, forbidden
-						}),
+					shareClient.EXPECT().CreateOrUpdate(gomock.Any(), "cloud-rg", generatedName, gomock.Any()).Return(nil, forbidden),
 				)
 
-				_, err := d.CreateVolume(attemptCtx, newRequest(nil))
-				gomega.Expect(err).To(gomega.Equal(putError(generatedName)))
-				expectNameUnlocked()
-			})
-
-			ginkgo.It("returns the error of the PUT when the delete fails", func(ctx context.Context) {
-				expectDNSExists(1)
-				failed := leftBehind(generatedName, armfileshares.FileShareProvisioningStateFailed, volName)
-				gomock.InOrder(append(failedPut(generatedName),
-					shareClient.EXPECT().Get(cleanupCtx, "cloud-rg", generatedName).Return(failed, nil),
-					shareClient.EXPECT().Delete(cleanupCtx, "cloud-rg", generatedName).Return(newTestARMError(http.StatusConflict, "ScopeLocked", "The scope is locked.")))...)
-
 				_, err := d.CreateVolume(ctx, newRequest(nil))
 				gomega.Expect(err).To(gomega.Equal(putError(generatedName)))
-				expectNameUnlocked()
-			})
-
-			ginkgo.It("returns the error of the PUT when the read fails, and deletes nothing", func(ctx context.Context) {
-				expectDNSExists(1)
-				gomock.InOrder(append(failedPut(generatedName),
-					shareClient.EXPECT().Get(cleanupCtx, "cloud-rg", generatedName).Return(nil, forbidden))...)
-
-				_, err := d.CreateVolume(ctx, newRequest(nil))
-				gomega.Expect(err).To(gomega.Equal(putError(generatedName)))
-				expectNameUnlocked()
-			})
-
-			// An operation that is not finished, or whose request was canceled or timed out in the middle, leaves a file share
-			// that is still being provisioned, and the retry finds it. A file share with no state is one that an aborted
-			// workflow can leave. The mocks have no Delete, so a delete fails the test.
-			ginkgo.DescribeTable("leaves a file share that is not in a final failed state",
-				func(ctx context.Context, state armfileshares.FileShareProvisioningState) {
-					expectDNSExists(1)
-					gomock.InOrder(append(failedPut(generatedName),
-						shareClient.EXPECT().Get(cleanupCtx, "cloud-rg", generatedName).Return(leftBehind(generatedName, state, volName), nil))...)
-
-					_, err := d.CreateVolume(ctx, newRequest(nil))
-					gomega.Expect(err).To(gomega.Equal(putError(generatedName)))
-					expectNameUnlocked()
-				},
-				ginkgo.Entry("Creating", armfileshares.FileShareProvisioningStateCreating),
-				ginkgo.Entry("Accepted", armfileshares.FileShareProvisioningStateAccepted),
-				ginkgo.Entry("Created", armfileshares.FileShareProvisioningStateCreated),
-				ginkgo.Entry("Deleting", armfileshares.FileShareProvisioningStateDeleting),
-				ginkgo.Entry("Succeeded", armfileshares.FileShareProvisioningStateSucceeded),
-				ginkgo.Entry("no state", armfileshares.FileShareProvisioningState("")),
-			)
-
-			// The ownership tag is the proof that the file share belongs to this volume.
-			ginkgo.It("leaves a Failed file share that belongs to another volume", func(ctx context.Context) {
-				expectDNSExists(1)
-				gomock.InOrder(append(failedPut(generatedName),
-					shareClient.EXPECT().Get(cleanupCtx, "cloud-rg", generatedName).Return(leftBehind(generatedName, armfileshares.FileShareProvisioningStateFailed, "pvc-other"), nil))...)
-
-				_, err := d.CreateVolume(ctx, newRequest(nil))
-				gomega.Expect(err).To(gomega.Equal(putError(generatedName)))
-				expectNameUnlocked()
-			})
-
-			// The name can belong to a customer, so the driver reads and deletes nothing. The mocks have no second read.
-			ginkgo.It("does not read the file share when the StorageClass sets the name", func(ctx context.Context) {
-				expectDNSExists(1)
-				gomock.InOrder(failedPut(fixedName)...)
-
-				_, err := d.CreateVolume(ctx, newRequest(map[string]string{"shareName": fixedName}))
-				gomega.Expect(err).To(gomega.Equal(putError(fixedName)))
 				expectNameUnlocked()
 			})
 
@@ -3741,8 +3502,10 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			// state can come from a later operation. The repair that fails must not delete it.
 			ginkgo.It("does not delete a Failed file share that the first read found, when the PUT that repairs it fails", func(ctx context.Context) {
 				expectDNSExists(1)
+				failed := existing(generatedName, false)
+				failed.Properties.ProvisioningState = to.Ptr(armfileshares.FileShareProvisioningStateFailed)
 				gomock.InOrder(
-					shareClient.EXPECT().Get(gomock.Any(), "cloud-rg", generatedName).Return(leftBehind(generatedName, armfileshares.FileShareProvisioningStateFailed, volName), nil),
+					shareClient.EXPECT().Get(gomock.Any(), "cloud-rg", generatedName).Return(failed, nil),
 					shareClient.EXPECT().CreateOrUpdate(gomock.Any(), "cloud-rg", generatedName, gomock.Any()).Return(nil, forbidden),
 				)
 
@@ -3753,10 +3516,8 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 		})
 
 		// The StorageClass names no subnet and no VNet, so they come from the cloud config, and the subnet is not there. The
-		// error is FailedPrecondition and keeps the hint for the cloud config. The file share exists by then and this call
-		// created it with a generated name, so the cleanup deletes it, with the context of the cleanup. The mocks have no
-		// private endpoint PUT, no zone group PUT, and no delete of the zone or the link.
-		ginkgo.It("returns FailedPrecondition for a subnet of the cloud config that does not exist, and cleans up the file share", func(ctx context.Context) {
+		// error is FailedPrecondition and keeps the hint for the cloud config without deleting the file share.
+		ginkgo.It("returns FailedPrecondition for a subnet of the cloud config that does not exist, without deleting the file share", func(ctx context.Context) {
 			d.cloud.SubnetName = "aks"
 			expectDNSExists(1)
 			gomock.InOrder(
@@ -3764,8 +3525,6 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 				shareClient.EXPECT().CreateOrUpdate(gomock.Any(), "cloud-rg", generatedName, gomock.Any()).Return(created(), nil),
 				endpointClient.EXPECT().Get(gomock.Any(), "vnet-rg", endpointOf(generatedName), nil).Return(nil, notFound),
 				subnetClient.EXPECT().Get(gomock.Any(), "vnet-rg", "vnet", "aks", gomock.Any()).Return(nil, notFound),
-				shareClient.EXPECT().Get(cleanupCtx, "cloud-rg", generatedName).Return(existing(generatedName, false), nil),
-				shareClient.EXPECT().Delete(cleanupCtx, "cloud-rg", generatedName).Return(nil),
 			)
 
 			_, err := d.CreateVolume(ctx, newRequest(map[string]string{"subnetName": ""}))
@@ -3775,20 +3534,14 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			expectNameUnlocked()
 		})
 
-		// A PUT that succeeded and returned no properties made a file share, and the call fails after that.
-		ginkgo.DescribeTable("deletes a generated file share that the PUT created with no properties, and keeps one with a name of the StorageClass",
-			func(ctx context.Context, parameters map[string]string, name string, result *armfileshares.FileShare, cleanedUp bool) {
+		// A PUT that succeeded and returned no properties leaves the share without deleting it.
+		ginkgo.DescribeTable("returns Internal without deleting when the PUT returns no properties",
+			func(ctx context.Context, parameters map[string]string, name string, result *armfileshares.FileShare) {
 				expectDNSExists(1)
 				gomock.InOrder(
 					shareClient.EXPECT().Get(gomock.Any(), "cloud-rg", name).Return(nil, notFound),
 					shareClient.EXPECT().CreateOrUpdate(gomock.Any(), "cloud-rg", name, gomock.Any()).Return(result, nil),
 				)
-				if cleanedUp {
-					gomock.InOrder(
-						shareClient.EXPECT().Get(cleanupCtx, "cloud-rg", name).Return(existing(name, false), nil),
-						shareClient.EXPECT().Delete(cleanupCtx, "cloud-rg", name).Return(nil),
-					)
-				}
 
 				_, err := d.CreateVolume(ctx, newRequest(parameters))
 				gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Internal))
@@ -3796,9 +3549,9 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 				gomega.Expect(status.Convert(err).Message()).To(gomega.ContainSubstring("has no properties"))
 				expectNameUnlocked()
 			},
-			ginkgo.Entry("a generated name and a result with no properties", nil, generatedName, &armfileshares.FileShare{}, true),
-			ginkgo.Entry("a generated name and a nil result", nil, generatedName, nil, true),
-			ginkgo.Entry("a name of the StorageClass", map[string]string{"shareName": fixedName}, fixedName, &armfileshares.FileShare{}, false),
+			ginkgo.Entry("a generated name and a result with no properties", nil, generatedName, &armfileshares.FileShare{}),
+			ginkgo.Entry("a generated name and a nil result", nil, generatedName, nil),
+			ginkgo.Entry("a name of the StorageClass", map[string]string{"shareName": fixedName}, fixedName, &armfileshares.FileShare{}),
 		)
 	})
 })

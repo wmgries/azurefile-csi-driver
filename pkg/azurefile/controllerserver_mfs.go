@@ -99,34 +99,27 @@ func findMFSTag(tags map[string]*string, name string) (string, bool) {
 }
 
 // ensureMFSFileShare creates the file share, or returns an existing file share that the driver created for this
-// volume. A request with the same volume name finds its own file share again, so a retry is safe. The second result
-// is true when no file share existed and the PUT of this call created one. It is false for a file share that this
-// call found ready, and for one that this call repaired with a new PUT after a failed or canceled provisioning: the
-// driver cannot tell whether an earlier call returned either of them as a volume. It is also false when the PUT
-// returned an error. When the GET found no file share, the name is one that the driver generated, the PUT returns
-// an error, and the context of the request is not done, the call deletes the file share that the PUT left in the Failed
-// or Canceled state: see cleanupMFSFileShareAfterFailedPut. The result of a PUT can have no properties, and the caller
-// checks for them.
+// volume. A request with the same volume name finds its own file share again, so a retry is safe. A share that
+// already exists in Failed or Canceled state is repaired with a new PUT. The result of a PUT can have no properties,
+// and the caller checks for them.
 //
 // The caller holds the volume lock of the file share ID, in lower case. Two volumes with the same fixed shareName have
 // different names, so the lock of the volume name does not stop them, and without the lock of the file share both can
 // find no file share and both send a PUT.
-func (d *fileSharesResourceProvider) ensureMFSFileShare(ctx context.Context, client filesharesrpclient.Interface, id MFSVolumeID, opts *mfsCreateOptions, volName string) (*armfileshares.FileShare, bool, error) {
-	existed := false
+func (d *fileSharesResourceProvider) ensureMFSFileShare(ctx context.Context, client filesharesrpclient.Interface, id MFSVolumeID, opts *mfsCreateOptions, volName string) (*armfileshares.FileShare, error) {
 	share, err := client.Get(ctx, id.ResourceGroup, id.Name)
 	if err != nil {
 		if !isMFSNotFound(err) {
-			return nil, false, toMFSStatusError(err, id.String())
+			return nil, toMFSStatusError(err, id.String())
 		}
 	} else {
-		existed = true
 		ready, err := checkExistingMFSFileShare(share, id, opts, volName)
 		if err != nil {
-			return nil, false, err
+			return nil, err
 		}
 		if ready {
 			klog.V(2).Infof("file share(%s) already exists, skip creating", id)
-			return share, false, nil
+			return share, nil
 		}
 		klog.V(2).Infof("file share(%s) is in provisioning state(%s), creating it again", id, ptr.Deref(share.Properties.ProvisioningState, ""))
 	}
@@ -135,14 +128,10 @@ func (d *fileSharesResourceProvider) ensureMFSFileShare(ctx context.Context, cli
 	start := time.Now()
 	share, err = client.CreateOrUpdate(ctx, id.ResourceGroup, id.Name, newMFSFileShare(opts, volName))
 	if err != nil {
-		// The GET found no file share, so the PUT of this call is the only one that can have made it.
-		if !existed && opts.GeneratedShareName {
-			cleanupMFSFileShareAfterFailedPut(ctx, client, id, volName, err)
-		}
-		return nil, false, toMFSStatusError(err, id.String())
+		return nil, toMFSStatusError(err, id.String())
 	}
 	klog.V(2).Infof("create file share %s successfully in %s", id, time.Since(start).Round(time.Millisecond))
-	return share, !existed, nil
+	return share, nil
 }
 
 // checkExistingMFSFileShare returns true for a file share that is ready to use, and false for a file share that
@@ -162,6 +151,12 @@ func checkExistingMFSFileShare(share *armfileshares.FileShare, id MFSVolumeID, o
 		return false, status.Errorf(codes.AlreadyExists, "file share %s already exists and belongs to another volume: %s supports one volume for each file share, use a different shareName, or include ${pvc.metadata.name} in shareName", id, microsoftFileShares)
 	}
 
+	// Repair owned Failed/Canceled shares (when properties are present) before checking fields so a partial failed PUT can be retried.
+	state := ptr.Deref(props.ProvisioningState, "")
+	if state == armfileshares.FileShareProvisioningStateFailed || state == armfileshares.FileShareProvisioningStateCanceled {
+		return false, nil
+	}
+
 	if mediaTier := ptr.Deref(props.MediaTier, ""); !strings.EqualFold(string(mediaTier), string(opts.MediaTier)) {
 		return false, status.Errorf(codes.AlreadyExists, "file share %s already exists, but its mediaTier %q is not %q", id, mediaTier, opts.MediaTier)
 	}
@@ -175,19 +170,14 @@ func checkExistingMFSFileShare(share *armfileshares.FileShare, id MFSVolumeID, o
 		return false, status.Errorf(codes.AlreadyExists, "file share %s already exists, but its capacity %d GiB is smaller than %d GiB", id, size, opts.SizeGiB)
 	}
 
-	switch state := ptr.Deref(props.ProvisioningState, ""); state {
-	case armfileshares.FileShareProvisioningStateSucceeded:
-		// A file share that is failed or canceled is created again with the requested subnets, so only a ready one is checked.
+	if state == armfileshares.FileShareProvisioningStateSucceeded {
 		if subnet := findMissingMFSSubnet(props, opts.AllowedSubnets); subnet != "" {
 			return false, status.Errorf(codes.AlreadyExists, "file share %s already exists, but its allowed subnets do not include %s", id, subnet)
 		}
 		return true, nil
-	case armfileshares.FileShareProvisioningStateFailed, armfileshares.FileShareProvisioningStateCanceled:
-		return false, nil
-	default:
-		// An operation of an earlier attempt can still run, and the state can be empty. The sidecar retries.
-		return false, status.Errorf(codes.Aborted, "file share %s is being provisioned", id)
 	}
+	// An operation of an earlier attempt can still run, and the state can be empty. The sidecar retries.
+	return false, status.Errorf(codes.Aborted, "file share %s is being provisioned", id)
 }
 
 // findMissingMFSSubnet returns a requested subnet that the file share does not allow, or an empty string.
@@ -365,13 +355,12 @@ func (d *fileSharesResourceProvider) createVolume(ctx context.Context, req *csi.
 		}
 	}
 
-	share, created, err := d.ensureMFSFileShare(ctx, client, id, opts, volName)
+	share, err := d.ensureMFSFileShare(ctx, client, id, opts, volName)
 	if err != nil {
 		return nil, err
 	}
 	hostName, mountName, err := d.finishMFSFileShare(ctx, opts, network, id, share)
 	if err != nil {
-		d.cleanupMFSFileShareOnFailure(ctx, client, id, opts, created, err)
 		return nil, err
 	}
 
@@ -391,7 +380,6 @@ func (d *fileSharesResourceProvider) createVolume(ctx context.Context, req *csi.
 // node mounts with, and for a private endpoint it creates the private endpoint and its DNS zone group. It returns the
 // host name and the mount name of the file share.
 func (d *fileSharesResourceProvider) finishMFSFileShare(ctx context.Context, opts *mfsCreateOptions, network *mfsNetwork, id MFSVolumeID, share *armfileshares.FileShare) (hostName, mountName string, err error) {
-	// A PUT can succeed and return no properties. The file share exists then, and the caller cleans it up.
 	if share == nil || share.Properties == nil {
 		return "", "", status.Errorf(codes.Internal, "file share %s has no properties", id)
 	}
@@ -410,110 +398,6 @@ func (d *fileSharesResourceProvider) finishMFSFileShare(ctx context.Context, opt
 		}
 	}
 	return hostName, mountName, nil
-}
-
-// mfsCleanupTimeout is how long the cleanup after a failed CreateVolume can take.
-//
-// Differs from classic: classic waits 2 minutes for the delete of one file share. The cleanup of a file share deletes
-// its private endpoint, and then the file share, and each of the two waits for a long running operation.
-const mfsCleanupTimeout = 5 * time.Minute
-
-// cleanupMFSFileShareOnFailure deletes the file share, and its private endpoint, after a step of CreateVolume failed
-// after the file share existed. This is the best effort cleanup of classic cleanupShareOnFailure. It runs only when
-// this call created the file share, and the driver made the file share name from the volume name. A file share that
-// this call found ready, or repaired after a failed provisioning, can be a volume that an earlier call returned, and
-// the PersistentVolume can be in use, so a failure in the replay must not delete it. A file share whose name the
-// StorageClass set can belong to a customer, so the driver leaves it. A failed cleanup is logged, and the caller
-// returns the first error. The cleanup has a context of its own, so that a cancellation that comes while it runs does
-// not stop it between the delete of the private endpoint and the delete of the file share. The driver never deletes
-// the private DNS zone or the VNet link, because other volumes use them.
-//
-// The cleanup does not run when the context of the request is done: the request was canceled, or its deadline passed.
-// The provisioner sends the request again with the same volume name, and the name of the file share comes from that
-// name, so a PVC has one file share and the retry finds it ready, or repairs it. A cleanup after the cancellation can
-// meet a retry that already found the file share ready and returned it as a volume, and delete the file share of a bound
-// PersistentVolume. The check runs once, before the first delete, so it narrows that window and does not close it. The
-// price is a file share that nothing deletes when the PVC is deleted before the retry: see the known window below.
-//
-// Differs from classic: classic cleans up only after a failed copy from a snapshot or a volume, and its only condition
-// is that the driver generated the file share name. This cleanup runs after any failure that follows the creation of
-// the file share, for example a private endpoint that cannot be created, and it also needs that this call created the
-// file share, and did not find or repair it.
-//
-// Known window: the volume lock is in the process, and the chart runs two controller replicas. If the provisioner of
-// this replica loses its lease while this call still runs, the other replica can replay the request, find the file
-// share ready, and return the volume, and then this cleanup deletes the file share of a bound PersistentVolume. It
-// needs a failover in the middle of the call, and the other replica must finish before this cleanup deletes the file
-// share. The cleanup stays, because without it a PVC that is deleted before its retry leaves a file share that nothing
-// deletes. Deleting the PVC removes a PersistentVolume whose file share is gone, because DeleteVolume counts a file
-// share that does not exist as deleted.
-func (d *fileSharesResourceProvider) cleanupMFSFileShareOnFailure(requestCtx context.Context, client filesharesrpclient.Interface, id MFSVolumeID, opts *mfsCreateOptions, created bool, reason error) {
-	if !created || !opts.GeneratedShareName {
-		klog.V(2).Infof("CreateVolume failed after file share(%s) existed, and this call did not create it with a name that the driver generated, so the driver does not delete it: %v", id, reason)
-		return
-	}
-	if err := requestCtx.Err(); err != nil {
-		klog.V(2).Infof("CreateVolume failed after file share(%s) existed, and the request is done (%v), so the driver does not delete the file share, and the retry uses it: %v", id, err, reason)
-		return
-	}
-	klog.V(2).Infof("CreateVolume failed after file share(%s) existed, cleaning up the file share and its private endpoint: %v", id, reason)
-	ctx, cancel := context.WithTimeout(context.Background(), mfsCleanupTimeout)
-	defer cancel()
-	// A file share that this call created has no snapshots, so the cleanup does not look for them.
-	if err := d.deleteMFSFileShare(ctx, client, nil, id); err != nil {
-		klog.Warningf("failed to clean up file share(%s) after CreateVolume failed with (%v): %v", id, reason, err)
-	}
-}
-
-// cleanupMFSFileShareAfterFailedPut deletes the file share that the PUT of this call left behind when it returned an
-// error. A PUT that returns an error can have made a file share, for example when the long running operation fails,
-// and the driver cannot tell from the error, so it reads the file share. It deletes the file share only when it is in
-// a final failed state, Failed or Canceled, as checkExistingMFSFileShare treats both, and has the ownership tag of this
-// volume. A file share in another state is left: a PUT whose request was canceled, or that timed out, leaves a file
-// share that is still being provisioned (the state is Creating or Accepted, and not Canceled), and the retry finds it.
-// Without this delete, a request that fails for a reason that a retry cannot change, for example a file share in a
-// region that the subnet does not reach, leaves a file share in Azure for every PVC, and if the PVC is deleted
-// before a retry succeeds, no volume exists for DeleteVolume to delete.
-//
-// The cleanup does not run when the context of the request is done, for the reason that cleanupMFSFileShareOnFailure
-// does not: the retry finds the file share, in the state that the PUT left, and repairs it. A PUT that fails because
-// the request was canceled is the common case.
-//
-// The caller holds the lock of the file share ID and has read that no file share existed, so the file share is the one
-// of this call. The delete is one DELETE and not the DeleteVolume steps, because the file share has no private
-// endpoint, which comes after the file share, and no snapshot, and because the DeleteVolume steps read the file share
-// again and check only that the ownership tag exists, so a change between the two reads would pass the check here. The
-// cleanup uses a new context for the reason that cleanupMFSFileShareOnFailure does, and a failed cleanup is logged,
-// because the caller returns the error of the PUT. A change of the file share between the read and the DELETE is
-// possible, as in DeleteVolume, because the DELETE has no condition on the state: the service ignores If-Match on a
-// DELETE, and a read returns no ETag (live, December 3, 2026). The known window of cleanupMFSFileShareOnFailure
-// applies here too.
-func cleanupMFSFileShareAfterFailedPut(requestCtx context.Context, client filesharesrpclient.Interface, id MFSVolumeID, volName string, reason error) {
-	if err := requestCtx.Err(); err != nil {
-		klog.V(2).Infof("the PUT of file share(%s) failed with (%v), and the request is done (%v), so the driver does not look for a file share to delete, and the retry uses it", id, reason, err)
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), mfsCleanupTimeout)
-	defer cancel()
-	share, err := client.Get(ctx, id.ResourceGroup, id.Name)
-	if err != nil {
-		if !isMFSNotFound(err) {
-			klog.Warningf("failed to read file share(%s) after its PUT failed with (%v), so the driver does not know whether to delete it: %v", id, reason, err)
-		}
-		return
-	}
-	if share == nil || share.Properties == nil {
-		return
-	}
-	state := ptr.Deref(share.Properties.ProvisioningState, "")
-	if owner, _ := findMFSTag(share.Tags, mfsVolumeNameTag); (state != armfileshares.FileShareProvisioningStateFailed && state != armfileshares.FileShareProvisioningStateCanceled) || owner != volName {
-		klog.V(2).Infof("the PUT of file share(%s) failed with (%v), and the file share is in provisioning state(%s), so the driver does not delete it", id, reason, state)
-		return
-	}
-	klog.V(2).Infof("the PUT of file share(%s) failed with (%v) and left the file share in provisioning state(%s), so the driver deletes it", id, reason, state)
-	if err := client.Delete(ctx, id.ResourceGroup, id.Name); err != nil && !isMFSNotFound(err) {
-		klog.Warningf("failed to delete file share(%s) after its PUT failed with (%v): %v", id, reason, err)
-	}
 }
 
 // newMFSVolumeContext returns the volume context of a new volume: a copy of the parameters, with the values that
