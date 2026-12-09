@@ -21,9 +21,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -39,9 +42,11 @@ import (
 )
 
 const (
-	mfsShareLeaseReleaseTimeout = 5 * time.Second
-	mfsShareLeaseAcquireRetries = 3
-	mfsServiceAccountNSPath     = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+	mfsShareLeaseReleaseTimeout   = 5 * time.Second
+	mfsShareLeaseAcquireRetries   = 3
+	mfsServiceAccountNSPath       = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
+	mfsPendingSnapshotsAnnotation = "file.csi.azure.com/pending-snapshots"
+	mfsMaxPendingSnapshots        = 64
 )
 
 var (
@@ -112,24 +117,124 @@ func isMFSLeaseExpired(lease *coordinationv1.Lease, now time.Time) bool {
 	return !ref.Add(time.Duration(ttl) * time.Second).After(now)
 }
 
+// mfsShareLock represents an acquired per-share lock and staged pending-snapshot state
+// persisted to the Kubernetes Lease upon Release (after the renewer goroutine stops).
+type mfsShareLock struct {
+	ctx       context.Context
+	releaseFn func()
+	mu        sync.Mutex
+	pending   map[string]time.Time
+	dirty     bool
+}
+
+func (l *mfsShareLock) Ctx() context.Context {
+	return l.ctx
+}
+
+func (l *mfsShareLock) Release() {
+	if l != nil && l.releaseFn != nil {
+		l.releaseFn()
+	}
+}
+
+func (l *mfsShareLock) PendingSnapshots() map[string]time.Time {
+	if l == nil {
+		return nil
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if len(l.pending) == 0 {
+		return nil
+	}
+	return maps.Clone(l.pending)
+}
+
+func (l *mfsShareLock) SetPendingSnapshot(name string, notBefore time.Time) {
+	if l == nil || name == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.pending == nil {
+		l.pending = make(map[string]time.Time)
+	}
+	if _, exists := l.pending[name]; !exists && len(l.pending) >= mfsMaxPendingSnapshots {
+		// Evict oldest entry if at cap.
+		var oldest string
+		var oldestTime time.Time
+		for k, v := range l.pending {
+			if oldest == "" || v.Before(oldestTime) {
+				oldest, oldestTime = k, v
+			}
+		}
+		klog.Warningf("evicting oldest pending snapshot %q from lock lease at cap (%d)", oldest, mfsMaxPendingSnapshots)
+		delete(l.pending, oldest)
+	}
+	l.pending[name] = notBefore.UTC()
+	l.dirty = true
+}
+
+func (l *mfsShareLock) ClearPendingSnapshot(name string) {
+	if l == nil || name == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, exists := l.pending[name]; exists {
+		delete(l.pending, name)
+		l.dirty = true
+	}
+}
+
+func (l *mfsShareLock) snapshotPending() (map[string]time.Time, bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return maps.Clone(l.pending), l.dirty
+}
+
+func parseMFSPendingSnapshots(annotations map[string]string) (map[string]time.Time, error) {
+	raw, ok := annotations[mfsPendingSnapshotsAnnotation]
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var parsed map[string]time.Time
+	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+		return nil, fmt.Errorf("invalid %s annotation: %w", mfsPendingSnapshotsAnnotation, err)
+	}
+	return parsed, nil
+}
+
+func encodeMFSPendingSnapshots(pending map[string]time.Time) string {
+	if len(pending) == 0 {
+		return ""
+	}
+	ordered := make(map[string]string, len(pending))
+	for _, k := range slices.Sorted(maps.Keys(pending)) {
+		ordered[k] = pending[k].UTC().Format(time.RFC3339Nano)
+	}
+	data, _ := json.Marshal(ordered)
+	return string(data)
+}
+
 // acquireMFSShareLock serializes DeleteVolume and CreateSnapshot for the same file share
 // within the process via d.volumeLocks and across controller Pods via a Kubernetes Lease.
 // It fails closed when d.kubeClient is nil unless kubeconfig == noNeedKubeConfig, and
-// returns a lockCtx that is canceled if Lease renewal fails or the local TTL expires.
-func (d *fileSharesResourceProvider) acquireMFSShareLock(ctx context.Context, id MFSVolumeID, errTarget string) (context.Context, func(), error) {
+// returns a lock handle whose Ctx() is canceled if Lease renewal fails or the local TTL expires.
+func (d *fileSharesResourceProvider) acquireMFSShareLock(ctx context.Context, id MFSVolumeID, errTarget string) (*mfsShareLock, error) {
 	if d.kubeClient == nil && d.kubeconfig != noNeedKubeConfig {
-		return nil, nil, status.Errorf(codes.FailedPrecondition, "cannot lock file share %s across controller replicas: kubeClient is nil", errTarget)
+		return nil, status.Errorf(codes.FailedPrecondition, "cannot lock file share %s across controller replicas: kubeClient is nil", errTarget)
 	}
 
 	lockKey := mfsVolumeLockKey(id)
 	if acquired := d.volumeLocks.TryAcquire(lockKey); !acquired {
-		return nil, nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
+		return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
 	}
 	if d.kubeClient == nil {
 		klog.Warningf("kubeClient is nil (%s), locking file share(%s) in-process only", noNeedKubeConfig, id)
 		var once sync.Once
-		return ctx, func() {
-			once.Do(func() { d.volumeLocks.Release(lockKey) })
+		return &mfsShareLock{
+			ctx:       ctx,
+			releaseFn: func() { once.Do(func() { d.volumeLocks.Release(lockKey) }) },
 		}, nil
 	}
 
@@ -167,7 +272,7 @@ func (d *fileSharesResourceProvider) acquireMFSShareLock(ctx context.Context, id
 			break
 		}
 		if !apierrors.IsAlreadyExists(err) {
-			return nil, nil, mfsLeaseError(ctx, leaseName, errTarget, err)
+			return nil, mfsLeaseError(ctx, leaseName, errTarget, err)
 		}
 
 		existing, getErr := leaseClient.Get(ctx, leaseName, metav1.GetOptions{})
@@ -175,12 +280,16 @@ func (d *fileSharesResourceProvider) acquireMFSShareLock(ctx context.Context, id
 			continue
 		}
 		if getErr != nil {
-			return nil, nil, mfsLeaseError(ctx, leaseName, errTarget, getErr)
+			return nil, mfsLeaseError(ctx, leaseName, errTarget, getErr)
 		}
 
 		holder := ptr.Deref(existing.Spec.HolderIdentity, "")
 		if holder != "" && !isMFSLeaseExpired(existing, mfsLockNow()) {
-			return nil, nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
+			return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
+		}
+
+		if _, parseErr := parseMFSPendingSnapshots(existing.Annotations); parseErr != nil {
+			return nil, status.Errorf(codes.Internal, "failed to parse lock lease %s for %s: %v", leaseName, errTarget, parseErr)
 		}
 
 		attemptTime = mfsLockNow()
@@ -200,16 +309,21 @@ func (d *fileSharesResourceProvider) acquireMFSShareLock(ctx context.Context, id
 			break
 		}
 		if apierrors.IsConflict(updErr) {
-			return nil, nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
+			return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
 		}
 		if apierrors.IsNotFound(updErr) {
 			continue
 		}
-		return nil, nil, mfsLeaseError(ctx, leaseName, errTarget, updErr)
+		return nil, mfsLeaseError(ctx, leaseName, errTarget, updErr)
 	}
 
 	if held == nil {
-		return nil, nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
+		return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, errTarget)
+	}
+
+	pending, parseErr := parseMFSPendingSnapshots(held.Annotations)
+	if parseErr != nil {
+		return nil, status.Errorf(codes.Internal, "failed to parse lock lease %s for %s: %v", leaseName, errTarget, parseErr)
 	}
 
 	releaseLocal = false
@@ -218,20 +332,25 @@ func (d *fileSharesResourceProvider) acquireMFSShareLock(ctx context.Context, id
 	renewDone := make(chan struct{})
 	go renewMFSShareLease(renewCtx, cancelLock, leaseClient, held, holderID, ttl, lastRenewTime, renewDone)
 
+	lock := &mfsShareLock{
+		ctx:     lockCtx,
+		pending: pending,
+	}
 	var once sync.Once
-	release := func() {
+	lock.releaseFn = func() {
 		once.Do(func() {
 			stopRenew()
 			<-renewDone
 			lost := errors.Is(context.Cause(lockCtx), errMFSLeaseLost)
 			cancelLock(nil)
 			if !lost {
-				releaseMFSLease(leaseClient, leaseName, holderID)
+				stagedPending, dirty := lock.snapshotPending()
+				releaseMFSLease(leaseClient, leaseName, holderID, stagedPending, dirty)
 			}
 			d.volumeLocks.Release(lockKey)
 		})
 	}
-	return lockCtx, release, nil
+	return lock, nil
 }
 
 func mfsLeaseError(ctx context.Context, leaseName, errTarget string, err error) error {
@@ -327,24 +446,70 @@ func renewMFSShareLease(
 	}
 }
 
-func releaseMFSLease(leaseClient coordinationclientv1.LeaseInterface, leaseName, holderID string) {
+func releaseMFSLease(leaseClient coordinationclientv1.LeaseInterface, leaseName, holderID string, stagedPending map[string]time.Time, dirty bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), mfsShareLeaseReleaseTimeout)
 	defer cancel()
 
-	cur, err := leaseClient.Get(ctx, leaseName, metav1.GetOptions{})
-	if err != nil {
-		if !apierrors.IsNotFound(err) {
+	for attempt := 0; attempt < mfsShareLeaseAcquireRetries; attempt++ {
+		cur, err := leaseClient.Get(ctx, leaseName, metav1.GetOptions{})
+		if err != nil {
+			if apierrors.IsNotFound(err) {
+				return
+			}
+			if attempt+1 < mfsShareLeaseAcquireRetries && ctx.Err() == nil {
+				continue
+			}
 			klog.Warningf("failed to read lock lease %s for release: %v", leaseName, err)
+			return
+		}
+		if ptr.Deref(cur.Spec.HolderIdentity, "") != holderID {
+			return
+		}
+
+		effectivePending := stagedPending
+		if !dirty {
+			parsed, parseErr := parseMFSPendingSnapshots(cur.Annotations)
+			if parseErr != nil {
+				// Fail closed: preserve the Lease rather than deleting unknown state.
+				klog.Warningf("preserving lock lease %s due to unparseable %s annotation: %v", leaseName, mfsPendingSnapshotsAnnotation, parseErr)
+				return
+			}
+			effectivePending = parsed
+		}
+
+		if len(effectivePending) > 0 {
+			next := cur.DeepCopy()
+			if next.Annotations == nil {
+				next.Annotations = make(map[string]string)
+			}
+			next.Annotations[mfsPendingSnapshotsAnnotation] = encodeMFSPendingSnapshots(effectivePending)
+			next.Spec.HolderIdentity = ptr.To("")
+			next.Spec.AcquireTime = nil
+			next.Spec.RenewTime = nil
+			if _, err := leaseClient.Update(ctx, next, metav1.UpdateOptions{}); err != nil {
+				if apierrors.IsNotFound(err) {
+					return
+				}
+				if attempt+1 < mfsShareLeaseAcquireRetries && ctx.Err() == nil {
+					continue
+				}
+				klog.Warningf("failed to preserve pending snapshots on lock lease %s (leaving held until TTL): %v", leaseName, err)
+			}
+			return
+		}
+
+		delOpts := metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{ResourceVersion: &cur.ResourceVersion},
+		}
+		if err := leaseClient.Delete(ctx, leaseName, delOpts); err != nil {
+			if apierrors.IsNotFound(err) {
+				return
+			}
+			if apierrors.IsConflict(err) && attempt+1 < mfsShareLeaseAcquireRetries && ctx.Err() == nil {
+				continue
+			}
+			klog.Warningf("failed to delete lock lease %s held by %s: %v", leaseName, holderID, err)
 		}
 		return
-	}
-	if ptr.Deref(cur.Spec.HolderIdentity, "") != holderID {
-		return
-	}
-	delOpts := metav1.DeleteOptions{
-		Preconditions: &metav1.Preconditions{ResourceVersion: &cur.ResourceVersion},
-	}
-	if err := leaseClient.Delete(ctx, leaseName, delOpts); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
-		klog.Warningf("failed to delete lock lease %s held by %s: %v", leaseName, holderID, err)
 	}
 }

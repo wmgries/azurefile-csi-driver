@@ -18,13 +18,17 @@ package azurefile
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
 	"github.com/Azure/azure-sdk-for-go/sdk/resourcemanager/fileshares/armfileshares"
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -38,6 +42,7 @@ import (
 	"sigs.k8s.io/azurefile-csi-driver/pkg/util"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpclient"
 	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/filesharesrpsnapshotclient"
+	"sigs.k8s.io/cloud-provider-azure/pkg/azclient/policy/retryrepectthrottled"
 	"sigs.k8s.io/cloud-provider-azure/pkg/consts"
 )
 
@@ -469,11 +474,12 @@ func (d *fileSharesResourceProvider) deleteVolume(ctx context.Context, req *csi.
 		return nil, err
 	}
 
-	lockCtx, releaseLock, err := d.acquireMFSShareLock(ctx, *id, volumeID)
+	lock, err := d.acquireMFSShareLock(ctx, *id, volumeID)
 	if err != nil {
 		return nil, err
 	}
-	defer releaseLock()
+	defer lock.Release()
+	lockCtx := lock.Ctx()
 
 	mc := newMFSMetricContext("controller_delete_volume").WithBasicVolumeInfo(id.ResourceGroup, id.SubscriptionID, d.Name)
 	defer func() {
@@ -488,7 +494,7 @@ func (d *fileSharesResourceProvider) deleteVolume(ctx context.Context, req *csi.
 	if err != nil {
 		return nil, err
 	}
-	if err := d.deleteMFSFileShare(lockCtx, client, snapshotClient, *id); err != nil {
+	if err := d.deleteMFSFileShare(lockCtx, client, snapshotClient, lock, *id); err != nil {
 		if lockErr := checkMFSLockContext(lockCtx, volumeID); lockErr != nil {
 			return nil, lockErr
 		}
@@ -501,13 +507,16 @@ func (d *fileSharesResourceProvider) deleteVolume(ctx context.Context, req *csi.
 // them, and waits for each operation. A file share that does not exist counts as deleted. The private endpoint comes
 // first, because the service refuses to delete a file share that has a private endpoint connection. With a snapshot
 // client, a file share that has snapshots is not touched: see ensureNoMFSSnapshots.
-func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, client filesharesrpclient.Interface, snapshotClient filesharesrpsnapshotclient.Interface, id MFSVolumeID) error {
+func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, client filesharesrpclient.Interface, snapshotClient filesharesrpsnapshotclient.Interface, lock *mfsShareLock, id MFSVolumeID) error {
 	share, err := client.Get(ctx, id.ResourceGroup, id.Name)
 	if err != nil {
 		if isMFSNotFound(err) {
 			klog.V(2).Infof("file share(%s) does not exist, skip deleting", id)
 			if lockErr := checkMFSLockContext(ctx, id.String()); lockErr != nil {
 				return lockErr
+			}
+			for snapName := range lock.PendingSnapshots() {
+				lock.ClearPendingSnapshot(snapName)
 			}
 			// The file share can have been deleted outside the driver, and its private endpoint is then still there,
 			// so the private endpoint is still looked for.
@@ -530,6 +539,9 @@ func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, cli
 	}
 
 	if snapshotClient != nil {
+		if err := reconcileMFSPendingSnapshots(ctx, snapshotClient, lock, id); err != nil {
+			return err
+		}
 		shareGone, err := ensureNoMFSSnapshots(ctx, client, snapshotClient, id)
 		if err != nil {
 			return err
@@ -931,11 +943,12 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 	// replicas (via Kubernetes Lease when kubeClient is configured) and within one process (via d.volumeLocks), so a
 	// delete cannot pass its check for snapshots while this call adds one. The loser returns Aborted, and the sidecar
 	// retries. Two creates of one volume exclude each other too.
-	lockCtx, releaseLock, err := d.acquireMFSShareLock(ctx, *shareID, sourceVolumeID)
+	lock, err := d.acquireMFSShareLock(ctx, *shareID, sourceVolumeID)
 	if err != nil {
 		return nil, err
 	}
-	defer releaseLock()
+	defer lock.Release()
+	lockCtx := lock.Ctx()
 
 	mc := newMFSMetricContext("controller_create_snapshot").WithBasicVolumeInfo(shareID.ResourceGroup, shareID.SubscriptionID, d.Name)
 	defer func() {
@@ -973,6 +986,7 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 	snapshot, err := snapshotClient.Get(lockCtx, shareID.ResourceGroup, shareID.Name, snapshotName)
 	if err == nil {
 		klog.V(2).Infof("snapshot(%s) already exists", snapshotID)
+		lock.ClearPendingSnapshot(snapshotName)
 		return newMFSCreateSnapshotResponse(snapshot, *snapshotID, sourceVolumeID, sizeBytes)
 	}
 	if !isMFSNotFound(err) {
@@ -996,10 +1010,51 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 		if lockErr := checkMFSLockContext(lockCtx, sourceVolumeID); lockErr != nil {
 			return nil, lockErr
 		}
+		if isAmbiguousSnapshotCreateError(lockCtx, err) {
+			lock.SetPendingSnapshot(snapshotName, mfsLockNow().Add(time.Duration(mfsShareLeaseTTLSeconds)*time.Second))
+		}
 		return nil, toMFSStatusError(err, snapshotID.String())
 	}
+	lock.ClearPendingSnapshot(snapshotName)
 	klog.V(2).Infof("created snapshot %s in %s", snapshotID, time.Since(start).Round(time.Millisecond))
 	return newMFSCreateSnapshotResponse(snapshot, *snapshotID, sourceVolumeID, sizeBytes)
+}
+
+func isAmbiguousSnapshotCreateError(ctx context.Context, err error) bool {
+	if ctx.Err() != nil ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, retryrepectthrottled.ErrTooManyRequest) {
+		return true
+	}
+	var respErr *azcore.ResponseError
+	if !errors.As(err, &respErr) {
+		return true
+	}
+	return respErr.StatusCode >= 500
+}
+
+func reconcileMFSPendingSnapshots(ctx context.Context, snapshotClient filesharesrpsnapshotclient.Interface, lock *mfsShareLock, id MFSVolumeID) error {
+	pending := lock.PendingSnapshots()
+	if len(pending) == 0 {
+		return nil
+	}
+	for _, snapName := range slices.Sorted(maps.Keys(pending)) {
+		notBefore := pending[snapName]
+		_, err := snapshotClient.Get(ctx, id.ResourceGroup, id.Name, snapName)
+		if err == nil {
+			return status.Errorf(codes.FailedPrecondition, "cannot delete file share %s because it has snapshot %q: delete the snapshot first", id, snapName)
+		}
+		if isMFSNotFound(err) {
+			if mfsLockNow().Before(notBefore) {
+				return status.Errorf(codes.Aborted, "snapshot %q of file share %s may still be creating after an earlier timeout; retry delete", snapName, id)
+			}
+			lock.ClearPendingSnapshot(snapName)
+			continue
+		}
+		return toMFSStatusError(err, id.String())
+	}
+	return nil
 }
 
 // newMFSCreateSnapshotResponse returns the response for a snapshot. The creation time is its snapshot time, and it
