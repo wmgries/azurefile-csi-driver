@@ -63,10 +63,22 @@ func TestGetMFSInfo(t *testing.T) {
 			volumeError: fmt.Sprintf(volumeFmt, snapshot),
 		},
 		{
-			name:        "share ID with a suffix",
-			id:          share + "#extra",
-			volumeError: fmt.Sprintf(unsuppFmt, share+"#extra"),
-			snapError:   fmt.Sprintf(snapFmt, share+"#extra"),
+			name:       "share ID with an owner suffix",
+			id:         share + "#extra",
+			wantVolume: &MFSVolumeID{SubscriptionID: "sub1", ResourceGroup: "rg1", Name: "share1", OwnerVolumeName: "extra"},
+			snapError:  fmt.Sprintf(snapFmt, share+"#extra"),
+		},
+		{
+			name:        "share ID with an empty suffix",
+			id:          share + "#",
+			volumeError: fmt.Sprintf(unsuppFmt, share+"#"),
+			snapError:   fmt.Sprintf(snapFmt, share+"#"),
+		},
+		{
+			name:        "share ID with multiple suffixes",
+			id:          share + "#a#b",
+			volumeError: fmt.Sprintf(unsuppFmt, share+"#a#b"),
+			snapError:   fmt.Sprintf(snapFmt, share+"#a#b"),
 		},
 		{
 			name:        "snapshot ID with a suffix",
@@ -156,4 +168,9 @@ func TestMFSIDString(t *testing.T) {
 	assert.Equal(t, "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.FileShares/fileShares/share1", share.String())
 	assert.Equal(t, "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.FileShares/fileShares/share1/fileShareSnapshots/snap1",
 		MFSSnapshotID{Share: share, Snapshot: "snap1"}.String())
+
+	owned := MFSVolumeID{SubscriptionID: "sub1", ResourceGroup: "rg1", Name: "share1", OwnerVolumeName: "pvc-1234"}
+	assert.Equal(t, "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.FileShares/fileShares/share1", owned.String())
+	assert.Equal(t, "/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.FileShares/fileShares/share1/fileShareSnapshots/snap1",
+		MFSSnapshotID{Share: owned, Snapshot: "snap1"}.String())
 }

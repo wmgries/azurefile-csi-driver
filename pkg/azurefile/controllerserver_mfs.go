@@ -259,6 +259,9 @@ func (d *fileSharesResourceProvider) createVolume(ctx context.Context, req *csi.
 	if len(volName) == 0 {
 		return nil, status.Error(codes.InvalidArgument, "CreateVolume Name must be provided")
 	}
+	if strings.Contains(volName, "#") {
+		return nil, status.Errorf(codes.InvalidArgument, "CreateVolume Name %q must not contain '#'", volName)
+	}
 	if err := isValidVolumeCapabilities(req.GetVolumeCapabilities()); err != nil {
 		return nil, status.Error(codes.InvalidArgument, fmt.Sprintf("CreateVolume Volume capabilities not valid: %v", err))
 	}
@@ -316,7 +319,12 @@ func (d *fileSharesResourceProvider) createVolume(ctx context.Context, req *csi.
 	// name does not exclude them, and neither does a DeleteVolume or a CreateSnapshot of the file share. The lock of the
 	// file share covers the whole call, so a second request returns Aborted at once and the sidecar retries it. The
 	// retry finds the file share of the first volume and returns AlreadyExists.
-	id := MFSVolumeID{SubscriptionID: opts.SubscriptionID, ResourceGroup: opts.ResourceGroup, Name: opts.ShareName}
+	id := MFSVolumeID{
+		SubscriptionID:  opts.SubscriptionID,
+		ResourceGroup:   opts.ResourceGroup,
+		Name:            opts.ShareName,
+		OwnerVolumeName: volName,
+	}
 	shareLockKey := mfsVolumeLockKey(id)
 	if acquired := d.volumeLocks.TryAcquire(shareLockKey); !acquired {
 		return nil, status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, id)
@@ -367,7 +375,7 @@ func (d *fileSharesResourceProvider) createVolume(ctx context.Context, req *csi.
 		return nil, err
 	}
 
-	volumeID = id.String()
+	volumeID = fmt.Sprintf("%s#%s", id.String(), volName)
 	isOperationSucceeded = true
 	return &csi.CreateVolumeResponse{
 		Volume: &csi.Volume{
@@ -590,9 +598,16 @@ func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, cli
 	}
 
 	// Differs from classic: only a file share with the ownership tag is deleted. Classic deletes the file share
-	// with no check. A handle has no volume name, so only the tag key counts.
-	if _, found := findMFSTag(share.Tags, mfsVolumeNameTag); !found {
+	// with no check. Legacy bare handles have no OwnerVolumeName, so only the tag key counts; dynamic handles carry
+	// #<ownerVolumeName>, so a retried DeleteVolume does not delete a replacement share created for another PVC.
+	// OwnerVolumeName enforcement is scoped to DeleteVolume; other RPCs operate on the share by ARM ID.
+	owner, found := findMFSTag(share.Tags, mfsVolumeNameTag)
+	if !found {
 		return status.Errorf(codes.FailedPrecondition, "file share %s was not created by the driver for a PersistentVolume, so the driver does not delete it: set the reclaim policy of the PersistentVolume to Retain, or delete the file share", id)
+	}
+	if id.OwnerVolumeName != "" && owner != id.OwnerVolumeName {
+		klog.V(2).Infof("file share(%s) belongs to volume %q, not %q; skipping delete", id, owner, id.OwnerVolumeName)
+		return nil
 	}
 
 	if snapshotClient != nil {

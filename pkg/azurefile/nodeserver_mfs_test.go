@@ -187,7 +187,7 @@ var _ = ginkgo.Describe("getNodeStageVolumeContext for Microsoft.FileShares", fu
 			gomega.Expect(result).To(gomega.Equal(expected))
 		},
 		ginkgo.Entry("a file share handle, and encryptInTransit unset", handle),
-		ginkgo.Entry("a handle with a suffix", handle+"#suffix"),
+		ginkgo.Entry("a handle with an unsupported suffix", handle+"#a#b"),
 	)
 
 	ginkgo.DescribeTable("returns InvalidArgument for a request that is not valid",
@@ -196,8 +196,8 @@ var _ = ginkgo.Describe("getNodeStageVolumeContext for Microsoft.FileShares", fu
 			gomega.Expect(result).To(gomega.BeNil())
 			gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument, expectedMessage)))
 		},
-		ginkgo.Entry("a handle that has a suffix, and two of the three keys", handle+"#suffix", serverAndShare(nil),
-			"volume handle "+handle+"#suffix has a format that this driver version does not support: update the driver"),
+		ginkgo.Entry("a handle that has an unsupported suffix, and two of the three keys", handle+"#a#b", serverAndShare(nil),
+			"volume handle "+handle+"#a#b has a format that this driver version does not support: update the driver"),
 		ginkgo.Entry("createFolderIfNotExist true, and a folderName", handle,
 			serverAndShare(map[string]string{"createFolderIfNotExist": "true", "folderName": "data"}),
 			`volume attribute "createFolderIfNotExist" is not supported for a Microsoft.FileShares volume: the driver creates the folder with FileREST and a storage account key, and Microsoft.FileShares does not support either, remove the attribute, and create the folder from a pod that mounts the file share`),
@@ -298,6 +298,16 @@ var _ = ginkgo.Describe("getNodeStageVolumeContext for Microsoft.FileShares read
 			map[string]string{"storageAccount": "stale", "mountPermissions": "0777", "encryptInTransit": "false"},
 			map[string]string{"protocol": "nfs", "server": host, "sharename": mountName, "storageaccount": "fs-xyz", "encryptintransit": "false", "mountPermissions": "0777"}),
 	)
+
+	ginkgo.It("reads the file share from ARM when an owned handle has no classic mount keys", func(ctx context.Context) {
+		expectRead(ctx, readyShare(), nil)
+
+		result, err := provider.getNodeStageVolumeContext(ctx, handle+"#pvc-1234", nil)
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(result).To(gomega.Equal(map[string]string{
+			"protocol": "nfs", "server": host, "sharename": mountName, "storageaccount": "fs-xyz", "encryptintransit": "true",
+		}))
+	})
 
 	ginkgo.DescribeTable("returns the error of the read",
 		func(ctx context.Context, readErr error, expectedCode codes.Code, expectedMessage string) {

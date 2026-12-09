@@ -1040,8 +1040,8 @@ var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
 		expectHandleUnlocked()
 	})
 
-	// The handle has no volume name, so the value of the tag cannot be checked.
-	ginkgo.DescribeTable("deletes a file share that has the ownership tag, with any value",
+	// Legacy bare handles have no volume name, so any ownership tag value is accepted.
+	ginkgo.DescribeTable("deletes a legacy bare-handle file share that has the ownership tag, with any value",
 		func(ctx context.Context, tags map[string]*string) {
 			expectClient()
 			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(&armfileshares.FileShare{Tags: tags}, nil)
@@ -1055,6 +1055,55 @@ var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
 		ginkgo.Entry("the tag of another volume", map[string]*string{mfsVolumeNameTag: to.Ptr("pvc-other")}),
 		ginkgo.Entry("an empty value", map[string]*string{mfsVolumeNameTag: to.Ptr("")}),
 	)
+
+	ginkgo.DescribeTable("deletes an owned-handle file share when the ownership tag matches",
+		func(ctx context.Context, tags map[string]*string) {
+			expectClient()
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(&armfileshares.FileShare{Tags: tags}, nil)
+			shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(nil)
+
+			_, err := deleteVolume(ctx, handle+"#pvc-1234")
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			expectHandleUnlocked()
+		},
+		ginkgo.Entry("exact tag name", map[string]*string{mfsVolumeNameTag: to.Ptr("pvc-1234")}),
+		ginkgo.Entry("tag name in another case", map[string]*string{"K8S-Azure-CSI-Volume-Name": to.Ptr("pvc-1234")}),
+	)
+
+	// Regression for P1 #1: a retried DeleteVolume for an older PVC must not delete a replacement share
+	// (or its private endpoint / snapshots) when the ownership tag names a different volume. Absent mock
+	// expectations on endpointClient, snapshotClient, and shareClient.Delete assert none are called.
+	ginkgo.DescribeTable("returns success without deleting when an owned handle does not match the share's ownership tag",
+		func(ctx context.Context, tags map[string]*string) {
+			expectClient()
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(&armfileshares.FileShare{
+				Tags: tags,
+				Properties: &armfileshares.FileShareProperties{
+					PrivateEndpointConnections: []*armfileshares.PrivateEndpointConnection{
+						{ID: to.Ptr(handle + "/privateEndpointConnections/pe1")},
+					},
+				},
+			}, nil)
+
+			resp, err := deleteVolume(ctx, handle+"#pvc-1234")
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(resp).To(gomega.Equal(&csi.DeleteVolumeResponse{}))
+			expectHandleUnlocked()
+		},
+		ginkgo.Entry("another volume's tag", map[string]*string{mfsVolumeNameTag: to.Ptr("pvc-other")}),
+		ginkgo.Entry("tag value in another case", map[string]*string{mfsVolumeNameTag: to.Ptr("PVC-1234")}),
+		ginkgo.Entry("an empty tag value", map[string]*string{mfsVolumeNameTag: to.Ptr("")}),
+	)
+
+	ginkgo.It("returns FailedPrecondition when an owned handle's share has no ownership tag", func(ctx context.Context) {
+		expectClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(&armfileshares.FileShare{}, nil)
+
+		_, err := deleteVolume(ctx, handle+"#pvc-1234")
+		gomega.Expect(err).To(gomega.Equal(status.Errorf(codes.FailedPrecondition,
+			"file share %s was not created by the driver for a PersistentVolume, so the driver does not delete it: set the reclaim policy of the PersistentVolume to Retain, or delete the file share", handle)))
+		expectHandleUnlocked()
+	})
 
 	// The mock has no Delete expectation, so a call to it fails the test.
 	ginkgo.DescribeTable("does not delete a file share that has no ownership tag",
@@ -1334,11 +1383,11 @@ var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
 	// Classic returns success for a handle that it cannot parse. Success here would make Kubernetes forget a volume
 	// and leave the file share in Azure. The mocks have no expectation, so a call to Azure fails the test.
 	ginkgo.It("returns InvalidArgument for a handle of this provider that is not a file share, and calls nothing", func(ctx context.Context) {
-		_, err := deleteVolume(ctx, handle+"#suffix")
+		_, err := deleteVolume(ctx, handle+"#a#b")
 		gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument,
-			"volume handle "+handle+"#suffix has a format that this driver version does not support: update the driver")))
-		gomega.Expect(d.volumeLocks.TryAcquire(handle + "#suffix")).To(gomega.BeTrue())
-		d.volumeLocks.Release(handle + "#suffix")
+			"volume handle "+handle+"#a#b has a format that this driver version does not support: update the driver")))
+		gomega.Expect(d.volumeLocks.TryAcquire(handle + "#a#b")).To(gomega.BeTrue())
+		d.volumeLocks.Release(handle + "#a#b")
 	})
 
 	ginkgo.It("returns Aborted while another call deletes the same volume, and leaves its lock held", func(ctx context.Context) {
@@ -1349,6 +1398,14 @@ var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
 		gomega.Expect(err).To(gomega.Equal(status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, handle)))
 		// The call must not release the lock of the other call.
 		gomega.Expect(d.volumeLocks.TryAcquire(lockKey)).To(gomega.BeFalse())
+	})
+
+	ginkgo.It("returns Aborted for an owned handle when the bare-handle lock is held", func(ctx context.Context) {
+		gomega.Expect(d.volumeLocks.TryAcquire(lockKey)).To(gomega.BeTrue())
+		defer d.volumeLocks.Release(lockKey)
+
+		_, err := deleteVolume(ctx, handle+"#pvc-1234")
+		gomega.Expect(err).To(gomega.Equal(status.Errorf(codes.Aborted, volumeOperationAlreadyExistsFmt, handle+"#pvc-1234")))
 	})
 
 	// Azure resource IDs are not case sensitive, so a static volume can name the file share of a dynamic volume with
@@ -1368,10 +1425,10 @@ var _ = ginkgo.Describe("DeleteVolume for Microsoft.FileShares", func() {
 	// A handle that does not parse is rejected before the lock, so another call that holds the lock of the same string
 	// does not turn the error into Aborted.
 	ginkgo.It("rejects a handle that does not parse before it looks at the lock", func(ctx context.Context) {
-		gomega.Expect(d.volumeLocks.TryAcquire(handle + "#suffix")).To(gomega.BeTrue())
-		defer d.volumeLocks.Release(handle + "#suffix")
+		gomega.Expect(d.volumeLocks.TryAcquire(handle + "#a#b")).To(gomega.BeTrue())
+		defer d.volumeLocks.Release(handle + "#a#b")
 
-		_, err := deleteVolume(ctx, handle+"#suffix")
+		_, err := deleteVolume(ctx, handle+"#a#b")
 		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.InvalidArgument))
 	})
 
@@ -1906,8 +1963,8 @@ var _ = ginkgo.Describe("CreateSnapshot for Microsoft.FileShares", func() {
 			gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument, expectedMessage)))
 		},
 		ginkgo.Entry("no name", &csi.CreateSnapshotRequest{SourceVolumeId: shareID}, "Snapshot name must be provided"),
-		ginkgo.Entry("a volume handle with a suffix", &csi.CreateSnapshotRequest{SourceVolumeId: shareID + "#suffix", Name: snapshotName},
-			"volume handle "+shareID+"#suffix has a format that this driver version does not support: update the driver"),
+		ginkgo.Entry("a volume handle with an unsupported suffix", &csi.CreateSnapshotRequest{SourceVolumeId: shareID + "#a#b", Name: snapshotName},
+			"volume handle "+shareID+"#a#b has a format that this driver version does not support: update the driver"),
 		ginkgo.Entry("a snapshot ID as the source volume", &csi.CreateSnapshotRequest{SourceVolumeId: snapshotID, Name: snapshotName},
 			fmt.Sprintf("volume handle %q%s", snapshotID, notShareIDFormat)),
 		ginkgo.Entry("a file share named ..", &csi.CreateSnapshotRequest{
@@ -1933,14 +1990,27 @@ var _ = ginkgo.Describe("CreateSnapshot for Microsoft.FileShares", func() {
 		ginkgo.Entry("metadata in two spellings", request(map[string]string{"metadata": "team=a", "Metadata": "team=b"}),
 			"the parameter metadata is set more than once, in different spellings: keep one"),
 		// The checks run in this order: the name is set, the handle parses, the parameters are known, and then the name is valid.
-		ginkgo.Entry("no name, and a handle with a suffix", &csi.CreateSnapshotRequest{SourceVolumeId: shareID + "#suffix"}, "Snapshot name must be provided"),
-		ginkgo.Entry("a handle with a suffix, and a parameter that no rule names", &csi.CreateSnapshotRequest{SourceVolumeId: shareID + "#suffix", Name: snapshotName, Parameters: map[string]string{"foo": "bar"}},
-			"volume handle "+shareID+"#suffix has a format that this driver version does not support: update the driver"),
-		ginkgo.Entry("a name of .., and a handle with a suffix", &csi.CreateSnapshotRequest{SourceVolumeId: shareID + "#suffix", Name: ".."},
-			"volume handle "+shareID+"#suffix has a format that this driver version does not support: update the driver"),
+		ginkgo.Entry("no name, and a handle with an unsupported suffix", &csi.CreateSnapshotRequest{SourceVolumeId: shareID + "#a#b"}, "Snapshot name must be provided"),
+		ginkgo.Entry("a handle with an unsupported suffix, and a parameter that no rule names", &csi.CreateSnapshotRequest{SourceVolumeId: shareID + "#a#b", Name: snapshotName, Parameters: map[string]string{"foo": "bar"}},
+			"volume handle "+shareID+"#a#b has a format that this driver version does not support: update the driver"),
+		ginkgo.Entry("a name of .., and a handle with an unsupported suffix", &csi.CreateSnapshotRequest{SourceVolumeId: shareID + "#a#b", Name: ".."},
+			"volume handle "+shareID+"#a#b has a format that this driver version does not support: update the driver"),
 		ginkgo.Entry("a name of .., and a parameter that no rule names", &csi.CreateSnapshotRequest{SourceVolumeId: shareID, Name: "..", Parameters: map[string]string{"foo": "bar"}},
 			`invalid parameter "foo" in storage class`),
 	)
+
+	ginkgo.It("creates a snapshot with a bare SnapshotId when SourceVolumeId carries an owner suffix", func(ctx context.Context) {
+		expectShareClient()
+		expectSnapshotClient()
+		expectShare(shareWithSize(to.Ptr(int32(32))), nil)
+		expectSnapshot(nil, missingSnapshot)
+		expectCreate(nil, existingSnapshot, nil)
+
+		resp, err := createSnapshot(ctx, &csi.CreateSnapshotRequest{SourceVolumeId: shareID + "#pvc-1234", Name: snapshotName})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(resp).To(gomega.Equal(response(shareID+"#pvc-1234", 34359738368)))
+		gomega.Expect(resp.Snapshot.SnapshotId).NotTo(gomega.ContainSubstring("#"))
+	})
 
 	ginkgo.It("stops before the file share read when there is no client for the subscription", func(ctx context.Context) {
 		computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(nil, errors.New("no client"))
@@ -2263,9 +2333,9 @@ var _ = ginkgo.Describe("ControllerExpandVolume for Microsoft.FileShares", func(
 
 	// Classic returns an error for a handle that it cannot parse, as here. The mocks have no expectation, so a call to Azure fails the test.
 	ginkgo.It("returns InvalidArgument for a handle of this provider that is not a file share, and calls nothing", func(ctx context.Context) {
-		_, err := d.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{VolumeId: handle + "#suffix", CapacityRange: &csi.CapacityRange{RequiredBytes: 40 * gib}})
+		_, err := d.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{VolumeId: handle + "#a#b", CapacityRange: &csi.CapacityRange{RequiredBytes: 40 * gib}})
 		gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument,
-			"volume handle "+handle+"#suffix has a format that this driver version does not support: update the driver")))
+			"volume handle "+handle+"#a#b has a format that this driver version does not support: update the driver")))
 	})
 
 	ginkgo.It("stops before the file share when there is no client for the subscription", func(ctx context.Context) {
@@ -2440,9 +2510,9 @@ var _ = ginkgo.Describe("ControllerModifyVolume for Microsoft.FileShares", func(
 
 	// The mocks have no expectation, so a call to Azure fails the test.
 	ginkgo.It("returns InvalidArgument for a handle of this provider that is not a file share, and calls nothing", func(ctx context.Context) {
-		_, err := d.ControllerModifyVolume(ctx, modifyRequest(handle+"#suffix", map[string]string{"provisionedIOPS": "5000"}))
+		_, err := d.ControllerModifyVolume(ctx, modifyRequest(handle+"#a#b", map[string]string{"provisionedIOPS": "5000"}))
 		gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument,
-			"volume handle "+handle+"#suffix has a format that this driver version does not support: update the driver")))
+			"volume handle "+handle+"#a#b has a format that this driver version does not support: update the driver")))
 	})
 
 	// The mocks have no expectation, so a call to Azure fails the test.
@@ -2575,8 +2645,8 @@ var _ = ginkgo.Describe("ValidateVolumeCapabilities for Microsoft.FileShares", f
 			gomega.Expect(err).To(gomega.Equal(status.Error(codes.InvalidArgument, expectedMessage)))
 		},
 		ginkgo.Entry("no capabilities", handle, []*csi.VolumeCapability(nil), missingCapabilities),
-		ginkgo.Entry("a handle with a suffix for a later driver version", handle+"#suffix", supportedCaps(),
-			"volume handle "+handle+"#suffix has a format that this driver version does not support: update the driver"),
+		ginkgo.Entry("a handle with an unsupported suffix for a later driver version", handle+"#a#b", supportedCaps(),
+			"volume handle "+handle+"#a#b has a format that this driver version does not support: update the driver"),
 	)
 
 	ginkgo.It("stops before the file share when there is no client for the subscription", func(ctx context.Context) {
@@ -2727,7 +2797,7 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 					PublicAccessProperties: &armfileshares.PublicAccessProperties{AllowedSubnets: []*string{to.Ptr(subnets[0]), to.Ptr(subnets[1])}},
 				},
 			}))
-			gomega.Expect(resp.Volume.VolumeId).To(gomega.Equal("/subscriptions/other-sub/resourceGroups/other-rg/providers/Microsoft.FileShares/fileShares/pvcn-1234"))
+			gomega.Expect(resp.Volume.VolumeId).To(gomega.Equal("/subscriptions/other-sub/resourceGroups/other-rg/providers/Microsoft.FileShares/fileShares/pvcn-1234#" + volName))
 			// The size of the file share, and not the size of the request
 			gomega.Expect(resp.Volume.CapacityBytes).To(gomega.Equal(64 * gib))
 			gomega.Expect(resp.Volume.VolumeContext).To(gomega.Equal(map[string]string{
@@ -2940,6 +3010,9 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			ginkgo.Entry("no name", func(_ *Driver, req *csi.CreateVolumeRequest) {
 				req.Name = ""
 			}, status.Error(codes.InvalidArgument, "CreateVolume Name must be provided")),
+			ginkgo.Entry("name containing #", func(_ *Driver, req *csi.CreateVolumeRequest) {
+				req.Name = "pvc#1"
+			}, status.Error(codes.InvalidArgument, `CreateVolume Name "pvc#1" must not contain '#'`)),
 			ginkgo.Entry("no volume capabilities", func(_ *Driver, req *csi.CreateVolumeRequest) {
 				req.VolumeCapabilities = nil
 			}, status.Error(codes.InvalidArgument, "CreateVolume Volume capabilities not valid: CreateVolume Volume capabilities must be provided")),
@@ -3096,7 +3169,7 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 			resp, err := d.CreateVolume(ctx, newRequest(map[string]string{"publicNetworkAccess": "Disabled"}))
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 
-			gomega.Expect(resp.Volume.VolumeId).To(gomega.Equal(shareID(generatedName)))
+			gomega.Expect(resp.Volume.VolumeId).To(gomega.Equal(shareID(generatedName) + "#" + volName))
 			// A private endpoint request has no allowed subnets. The file share is reached through the private endpoint, and
 			// the request turns off the public network access.
 			gomega.Expect(body.Properties.PublicAccessProperties).To(gomega.BeNil())
@@ -3303,7 +3376,7 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 
 			resp, err := d.CreateVolume(ctx, newRequest(parameters))
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			gomega.Expect(resp.Volume.VolumeId).To(gomega.Equal(shareID(name)))
+			gomega.Expect(resp.Volume.VolumeId).To(gomega.Equal(shareID(name) + "#" + volName))
 			expectNameUnlocked()
 		}
 
@@ -3421,7 +3494,7 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 
 			resp, err := d.CreateVolume(ctx, newRequest(nil))
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			gomega.Expect(resp.Volume.VolumeId).To(gomega.Equal(shareID(generatedName)))
+			gomega.Expect(resp.Volume.VolumeId).To(gomega.Equal(shareID(generatedName) + "#" + volName))
 
 			_, err = d.CreateVolume(ctx, newRequest(nil))
 			gomega.Expect(err).To(gomega.Equal(groupFailure(generatedName)))
@@ -3456,7 +3529,7 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 
 			resp, err := d.CreateVolume(ctx, newRequest(nil))
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
-			gomega.Expect(resp.Volume.VolumeId).To(gomega.Equal(shareID(generatedName)))
+			gomega.Expect(resp.Volume.VolumeId).To(gomega.Equal(shareID(generatedName) + "#" + volName))
 
 			_, err = d.CreateVolume(ctx, newRequest(nil))
 			gomega.Expect(err).To(gomega.Equal(groupFailure(generatedName)))

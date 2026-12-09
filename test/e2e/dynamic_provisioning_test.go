@@ -2278,7 +2278,11 @@ var _ = ginkgo.Describe("Dynamic Provisioning", func() {
 				// in Azure.
 				id, err := azurefile.GetMFSInfoFromSnapshotID(snapshotHandle)
 				framework.ExpectNoError(err)
-				gomega.Expect(id.Share.String()).To(gomega.Equal(handle))
+				volID, err := azurefile.GetMFSFileShareInfo(handle)
+				framework.ExpectNoError(err)
+				gomega.Expect(volID.OwnerVolumeName).NotTo(gomega.BeEmpty())
+				gomega.Expect(snapshotHandle).NotTo(gomega.ContainSubstring("#"))
+				gomega.Expect(id.Share.String()).To(gomega.Equal(volID.String()))
 				gomega.Expect(snapshotHandles).NotTo(gomega.ContainElement(snapshotHandle))
 				snapshotHandles = append(snapshotHandles, snapshotHandle)
 				snapshot := eventuallyMFSSnapshot(ctx, snapshotHandle)

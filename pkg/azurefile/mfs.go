@@ -40,14 +40,17 @@ const (
 	mfsFileShareSnapshotsType = "fileShareSnapshots"
 )
 
-// MFSVolumeID is the volume handle of a file share of Microsoft.FileShares: its ARM resource ID.
+// MFSVolumeID is the volume handle of a file share of Microsoft.FileShares: its ARM resource ID,
+// optionally paired with the creating volume name on dynamic handles.
 type MFSVolumeID struct {
-	SubscriptionID string
-	ResourceGroup  string
-	Name           string
+	SubscriptionID  string
+	ResourceGroup   string
+	Name            string
+	OwnerVolumeName string
 }
 
 // String always writes the provider and type in the same case, so that the same share has the same handle.
+// OwnerVolumeName is excluded so ARM resource IDs, lock keys, and snapshot IDs stay canonical.
 func (id MFSVolumeID) String() string {
 	return fmt.Sprintf("/subscriptions/%s/resourceGroups/%s/providers/%s/%s/%s",
 		id.SubscriptionID, id.ResourceGroup, microsoftFileShares, mfsFileSharesType, id.Name)
@@ -65,17 +68,21 @@ func (id MFSSnapshotID) String() string {
 }
 
 // GetMFSFileShareInfo parses a Microsoft.FileShares volume handle. The provider selection accepts any ID that names
-// the provider, and this parser is strict, so an RPC returns InvalidArgument for an ID that does not parse. A handle
-// with a suffix after '#' is reserved for later driver versions, so it returns an error.
+// the provider, and this parser is strict, so an RPC returns InvalidArgument for an ID that does not parse. Dynamic
+// handles append #<ownerVolumeName> to bind the handle to the creating volume; other '#' suffixes are reserved for
+// later driver versions and return an error.
 func GetMFSFileShareInfo(handle string) (*MFSVolumeID, error) {
-	resourceID, _, hasSuffix := strings.Cut(handle, "#")
+	resourceID, ownerVolumeName, hasSuffix := strings.Cut(handle, "#")
 	share, _, ok := parseMFSResourceID(resourceID, false)
 	if !ok {
 		return nil, status.Errorf(codes.InvalidArgument,
 			"volume handle %q is not a Microsoft.FileShares volume ID: expected /subscriptions/<subscription>/resourceGroups/<group>/providers/Microsoft.FileShares/fileShares/<name>", handle)
 	}
 	if hasSuffix {
-		return nil, newUnsupportedHandleError(handle)
+		if ownerVolumeName == "" || strings.Contains(ownerVolumeName, "#") {
+			return nil, newUnsupportedHandleError(handle)
+		}
+		share.OwnerVolumeName = ownerVolumeName
 	}
 	return &share, nil
 }
