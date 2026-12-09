@@ -2064,7 +2064,9 @@ var _ = ginkgo.Describe("CreateSnapshot for Microsoft.FileShares", func() {
 	ginkgo.It("creates a snapshot with a bare SnapshotId when SourceVolumeId carries an owner suffix", func(ctx context.Context) {
 		expectShareClient()
 		expectSnapshotClient()
-		expectShare(shareWithSize(to.Ptr(int32(32))), nil)
+		owned := shareWithSize(to.Ptr(int32(32)))
+		owned.Tags = map[string]*string{mfsVolumeNameTag: to.Ptr("pvc-1234")}
+		expectShare(owned, nil)
 		expectSnapshot(nil, missingSnapshot)
 		expectCreate(nil, existingSnapshot, nil)
 
@@ -2073,6 +2075,24 @@ var _ = ginkgo.Describe("CreateSnapshot for Microsoft.FileShares", func() {
 		gomega.Expect(resp).To(gomega.Equal(response(shareID+"#pvc-1234", 34359738368)))
 		gomega.Expect(resp.Snapshot.SnapshotId).NotTo(gomega.ContainSubstring("#"))
 	})
+
+	ginkgo.DescribeTable("returns NotFound when SourceVolumeId carries an owner suffix that does not match the share",
+		func(ctx context.Context, tags map[string]*string) {
+			expectShareClient()
+			share := shareWithSize(to.Ptr(int32(32)))
+			share.Tags = tags
+			expectShare(share, nil)
+
+			resp, err := createSnapshot(ctx, &csi.CreateSnapshotRequest{SourceVolumeId: shareID + "#pvc-1234", Name: snapshotName})
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.NotFound))
+			gomega.Expect(d.volumeLocks.TryAcquire(strings.ToLower(shareID))).To(gomega.BeTrue())
+			d.volumeLocks.Release(strings.ToLower(shareID))
+		},
+		ginkgo.Entry("replacement PVC tag", map[string]*string{mfsVolumeNameTag: to.Ptr("pvc-other")}),
+		ginkgo.Entry("tag value in another case", map[string]*string{mfsVolumeNameTag: to.Ptr("PVC-1234")}),
+		ginkgo.Entry("missing ownership tag", nil),
+	)
 
 	ginkgo.It("stops before the file share read when there is no client for the subscription", func(ctx context.Context) {
 		computeClientFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(nil, errors.New("no client"))
@@ -2406,6 +2426,43 @@ var _ = ginkgo.Describe("ControllerExpandVolume for Microsoft.FileShares", func(
 		_, err := d.ControllerExpandVolume(ctx, expandRequest(40*gib))
 		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share client for subscription other-sub: no client")))
 	})
+
+	ginkgo.DescribeTable("returns NotFound when an owned handle does not match the share's ownership tag",
+		func(ctx context.Context, currentGiB int32, tags map[string]*string) {
+			expectClient()
+			share := shareOf(to.Ptr(currentGiB))
+			share.Tags = tags
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil)
+
+			resp, err := d.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{
+				VolumeId:      handle + "#pvc-1234",
+				CapacityRange: &csi.CapacityRange{RequiredBytes: 40 * gib},
+			})
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.NotFound))
+		},
+		ginkgo.Entry("replacement PVC tag", int32(32), map[string]*string{mfsVolumeNameTag: to.Ptr("pvc-other")}),
+		ginkgo.Entry("tag value in another case", int32(32), map[string]*string{mfsVolumeNameTag: to.Ptr("PVC-1234")}),
+		ginkgo.Entry("missing ownership tag", int32(32), nil),
+		ginkgo.Entry("replacement PVC already larger than request", int32(64), map[string]*string{mfsVolumeNameTag: to.Ptr("pvc-other")}),
+	)
+
+	ginkgo.It("expands an owned handle when the ownership tag matches", func(ctx context.Context) {
+		expectClient()
+		share := shareOf(to.Ptr(int32(32)))
+		share.Tags = map[string]*string{mfsVolumeNameTag: to.Ptr("pvc-1234")}
+		gomock.InOrder(
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil),
+			shareClient.EXPECT().Update(gomock.Any(), "other-rg", "pvc-1234", gomock.Any()).Return(shareOf(to.Ptr(int32(40))), nil),
+		)
+
+		resp, err := d.ControllerExpandVolume(ctx, &csi.ControllerExpandVolumeRequest{
+			VolumeId:      handle + "#pvc-1234",
+			CapacityRange: &csi.CapacityRange{RequiredBytes: 40 * gib},
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(resp.CapacityBytes).To(gomega.Equal(40 * gib))
+	})
 })
 
 var _ = ginkgo.Describe("ControllerModifyVolume for Microsoft.FileShares", func() {
@@ -2589,6 +2646,43 @@ var _ = ginkgo.Describe("ControllerModifyVolume for Microsoft.FileShares", func(
 		_, err := d.ControllerModifyVolume(ctx, modifyRequest(handle, map[string]string{"provisionedIOPS": "5000"}))
 		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share client for subscription other-sub: no client")))
 	})
+
+	ginkgo.DescribeTable("returns NotFound when an owned handle does not match the share's ownership tag",
+		func(ctx context.Context, tags map[string]*string) {
+			expectClient()
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(&armfileshares.FileShare{Tags: tags}, nil)
+
+			resp, err := d.ControllerModifyVolume(ctx, modifyRequest(handle+"#pvc-1234", map[string]string{"provisionedIOPS": "5000"}))
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.NotFound))
+		},
+		ginkgo.Entry("replacement PVC tag", map[string]*string{mfsVolumeNameTag: to.Ptr("pvc-other")}),
+		ginkgo.Entry("tag value in another case", map[string]*string{mfsVolumeNameTag: to.Ptr("PVC-1234")}),
+		ginkgo.Entry("missing ownership tag", nil),
+	)
+
+	ginkgo.It("returns mapped error and skips Update when pre-modify Get fails for an owned handle", func(ctx context.Context) {
+		expectClient()
+		shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").
+			Return(nil, newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found."))
+
+		_, err := d.ControllerModifyVolume(ctx, modifyRequest(handle+"#pvc-1234", map[string]string{"provisionedIOPS": "5000"}))
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.NotFound))
+	})
+
+	ginkgo.It("reads owner and updates when an owned handle matches the share's ownership tag", func(ctx context.Context) {
+		expectClient()
+		gomock.InOrder(
+			shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(&armfileshares.FileShare{
+				Tags: map[string]*string{mfsVolumeNameTag: to.Ptr("pvc-1234")},
+			}, nil),
+			shareClient.EXPECT().Update(gomock.Any(), "other-rg", "pvc-1234", gomock.Any()).Return(&armfileshares.FileShare{}, nil),
+		)
+
+		resp, err := d.ControllerModifyVolume(ctx, modifyRequest(handle+"#pvc-1234", map[string]string{"provisionedIOPS": "5000"}))
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(resp).To(gomega.Equal(&csi.ControllerModifyVolumeResponse{}))
+	})
 })
 
 var _ = ginkgo.Describe("ValidateVolumeCapabilities for Microsoft.FileShares", func() {
@@ -2716,6 +2810,31 @@ var _ = ginkgo.Describe("ValidateVolumeCapabilities for Microsoft.FileShares", f
 
 		_, err := d.ValidateVolumeCapabilities(ctx, validateRequest(handle, supportedCaps()))
 		gomega.Expect(err).To(gomega.Equal(status.Error(codes.Internal, "failed to get file share client for subscription other-sub: no client")))
+	})
+
+	ginkgo.DescribeTable("returns NotFound when an owned handle does not match the share's ownership tag",
+		func(ctx context.Context, tags map[string]*string) {
+			expectClient()
+			expectRead(&armfileshares.FileShare{Tags: tags}, nil)
+
+			resp, err := d.ValidateVolumeCapabilities(ctx, validateRequest(handle+"#pvc-1234", supportedCaps()))
+			gomega.Expect(resp).To(gomega.BeNil())
+			gomega.Expect(status.Code(err)).To(gomega.Equal(codes.NotFound))
+		},
+		ginkgo.Entry("replacement PVC tag", map[string]*string{mfsVolumeNameTag: to.Ptr("pvc-other")}),
+		ginkgo.Entry("tag value in another case", map[string]*string{mfsVolumeNameTag: to.Ptr("PVC-1234")}),
+		ginkgo.Entry("missing ownership tag", nil),
+	)
+
+	ginkgo.It("confirms capabilities for an owned handle when the ownership tag matches", func(ctx context.Context) {
+		expectClient()
+		expectRead(&armfileshares.FileShare{Tags: map[string]*string{mfsVolumeNameTag: to.Ptr("pvc-1234")}}, nil)
+
+		resp, err := d.ValidateVolumeCapabilities(ctx, validateRequest(handle+"#pvc-1234", supportedCaps()))
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+		gomega.Expect(resp).To(gomega.Equal(&csi.ValidateVolumeCapabilitiesResponse{
+			Confirmed: &csi.ValidateVolumeCapabilitiesResponse_Confirmed{VolumeCapabilities: supportedCaps()},
+		}))
 	})
 })
 

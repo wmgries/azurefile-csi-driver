@@ -528,7 +528,6 @@ func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, cli
 	// Differs from classic: only a file share with the ownership tag is deleted. Classic deletes the file share
 	// with no check. Legacy bare handles have no OwnerVolumeName, so only the tag key counts; dynamic handles carry
 	// #<ownerVolumeName>, so a retried DeleteVolume does not delete a replacement share created for another PVC.
-	// OwnerVolumeName enforcement is scoped to DeleteVolume; other RPCs operate on the share by ARM ID.
 	owner, found := findMFSTag(share.Tags, mfsVolumeNameTag)
 	if !found {
 		return status.Errorf(codes.FailedPrecondition, "file share %s was not created by the driver for a PersistentVolume, so the driver does not delete it: set the reclaim policy of the PersistentVolume to Retain, or delete the file share", id)
@@ -677,6 +676,9 @@ func (d *fileSharesResourceProvider) controllerExpandVolume(ctx context.Context,
 	if err != nil {
 		return nil, toMFSStatusError(err, id.String())
 	}
+	if err := checkMFSShareOwner(share, *id); err != nil {
+		return nil, err
+	}
 	if share.Properties == nil {
 		return nil, status.Errorf(codes.Internal, "file share %s has no properties", id)
 	}
@@ -745,6 +747,16 @@ func (d *fileSharesResourceProvider) controllerModifyVolume(ctx context.Context,
 	client, err := d.getFileSharesRPClientForSub(id.SubscriptionID)
 	if err != nil {
 		return nil, err
+	}
+
+	if id.OwnerVolumeName != "" {
+		share, err := client.Get(ctx, id.ResourceGroup, id.Name)
+		if err != nil {
+			return nil, toMFSStatusError(err, id.String())
+		}
+		if err := checkMFSShareOwner(share, *id); err != nil {
+			return nil, err
+		}
 	}
 
 	klog.V(2).Infof("ControllerModifyVolume: volumeID(%s) provisionedIOPS(%s) provisionedBandwidth(%s)",
@@ -832,10 +844,13 @@ func (d *fileSharesResourceProvider) validateVolumeCapabilities(ctx context.Cont
 	if err != nil {
 		return nil, err
 	}
-	// Only the existence of the file share counts, as in classic. The service reports a file share that is being deleted
-	// with its old state until it is gone, so the state would not help.
-	if _, err := client.Get(ctx, id.ResourceGroup, id.Name); err != nil {
+	// Only the existence (and owner match for suffixed handles) of the file share counts, as in classic.
+	share, err := client.Get(ctx, id.ResourceGroup, id.Name)
+	if err != nil {
 		return nil, toMFSStatusError(err, id.String())
+	}
+	if err := checkMFSShareOwner(share, *id); err != nil {
+		return nil, err
 	}
 
 	// Differs from classic: the capabilities are checked, and the response confirms all of them or none of them,
@@ -971,6 +986,9 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 		}
 		return nil, toMFSStatusError(err, shareID.String())
 	}
+	if err := checkMFSShareOwner(share, *shareID); err != nil {
+		return nil, err
+	}
 	if share == nil || share.Properties == nil {
 		return nil, status.Errorf(codes.Internal, "file share %s has no properties", shareID)
 	}
@@ -1018,6 +1036,26 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 	lock.ClearPendingSnapshot(snapshotName)
 	klog.V(2).Infof("created snapshot %s in %s", snapshotID, time.Since(start).Round(time.Millisecond))
 	return newMFSCreateSnapshotResponse(snapshot, *snapshotID, sourceVolumeID, sizeBytes)
+}
+
+// checkMFSShareOwner verifies that share carries mfsVolumeNameTag == id.OwnerVolumeName when id is an owned
+// dynamic handle, returning codes.NotFound on mismatch or missing tag. Legacy bare handles (OwnerVolumeName == "")
+// are allowed without a tag check.
+func checkMFSShareOwner(share *armfileshares.FileShare, id MFSVolumeID) error {
+	if id.OwnerVolumeName == "" {
+		return nil
+	}
+	if share == nil {
+		return status.Errorf(codes.Internal, "file share %s has no properties", id)
+	}
+	owner, found := findMFSTag(share.Tags, mfsVolumeNameTag)
+	if !found {
+		return status.Errorf(codes.NotFound, "file share %s has no ownership tag for volume %q", id, id.OwnerVolumeName)
+	}
+	if owner != id.OwnerVolumeName {
+		return status.Errorf(codes.NotFound, "file share %s belongs to volume %q, not %q", id, owner, id.OwnerVolumeName)
+	}
+	return nil
 }
 
 func isAmbiguousSnapshotCreateError(ctx context.Context, err error) bool {
