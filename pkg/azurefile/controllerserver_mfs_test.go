@@ -2972,6 +2972,62 @@ var _ = ginkgo.Describe("CreateVolume for Microsoft.FileShares", func() {
 				d.Cap = []*csi.ControllerServiceCapability{}
 			}, status.Errorf(codes.InvalidArgument, "CREATE_DELETE_VOLUME")),
 		)
+
+		// Regression for P1 #4: VolumeAttributesClass must only allow provisionedIOPS and provisionedBandwidth,
+		// rejected before acquiring locks (volumeLocks pre-held) or calling Azure (strict mocks have no expectations).
+		ginkgo.DescribeTable("rejects disallowed MutableParameters before taking the lock",
+			func(ctx context.Context, scParams, mutableParams map[string]string, expectedKey string) {
+				gomega.Expect(d.volumeLocks.TryAcquire(volName)).To(gomega.BeTrue())
+				defer d.volumeLocks.Release(volName)
+
+				req := newRequest(volName, scParams)
+				req.MutableParameters = mutableParams
+				_, err := d.CreateVolume(ctx, req)
+				gomega.Expect(err).To(gomega.Equal(status.Errorf(codes.InvalidArgument,
+					"mutable parameter %q is not supported for Microsoft.FileShares: only provisionedIOPS and provisionedBandwidth are mutable", expectedKey)))
+			},
+			ginkgo.Entry("publicNetworkAccess override of StorageClass",
+				map[string]string{"publicNetworkAccess": "Disabled"}, map[string]string{"publicNetworkAccess": "Enabled"}, "publicNetworkAccess"),
+			ginkgo.Entry("encryptInTransit", nil, map[string]string{"encryptInTransit": "false"}, "encryptInTransit"),
+			ginkgo.Entry("rootSquashType", nil, map[string]string{"rootSquashType": "NoRootSquash"}, "rootSquashType"),
+			ginkgo.Entry("shareName", nil, map[string]string{"shareName": "other"}, "shareName"),
+			ginkgo.Entry("mixed-case disallowed key", nil, map[string]string{"PUBLICNETWORKACCESS": "Enabled"}, "PUBLICNETWORKACCESS"),
+			ginkgo.Entry("disallowed key with empty value", nil, map[string]string{"publicNetworkAccess": ""}, "publicNetworkAccess"),
+			ginkgo.Entry("whitespace-padded allowed key", nil, map[string]string{" provisionedIOPS": "4000"}, " provisionedIOPS"),
+			ginkgo.Entry("unknown key", nil, map[string]string{"unsupportedParam": "1"}, "unsupportedParam"),
+			ginkgo.Entry("allowed and disallowed keys mixed", nil, map[string]string{"provisionedIOPS": "4000", "encryptInTransit": "false"}, "encryptInTransit"),
+		)
+
+		ginkgo.It("reports disallowed MutableParameters deterministically across sorted keys", func(ctx context.Context) {
+			req := newRequest(volName, nil)
+			req.MutableParameters = map[string]string{"shareName": "x", "encryptInTransit": "false"}
+			_, firstErr := d.CreateVolume(ctx, req)
+			gomega.Expect(status.Code(firstErr)).To(gomega.Equal(codes.InvalidArgument))
+			gomega.Expect(status.Convert(firstErr).Message()).To(gomega.ContainSubstring("encryptInTransit"))
+			for range 20 {
+				_, err := d.CreateVolume(ctx, req)
+				gomega.Expect(err).To(gomega.Equal(firstErr))
+			}
+		})
+
+		ginkgo.It("accepts uppercase allowed MutableParameters", func(ctx context.Context) {
+			expectClient("cloud-sub")
+			expectSubnets()
+			shareClient.EXPECT().Get(gomock.Any(), "cloud-rg", shareName).Return(nil, notFound)
+			var body armfileshares.FileShare
+			shareClient.EXPECT().CreateOrUpdate(gomock.Any(), "cloud-rg", shareName, gomock.Any()).DoAndReturn(
+				func(_ context.Context, _, _ string, put armfileshares.FileShare) (*armfileshares.FileShare, error) {
+					body = put
+					return created(32), nil
+				})
+			req := newRequest(volName, nil)
+			req.MutableParameters = map[string]string{"PROVISIONEDIOPS": "4000", "PROVISIONEDBANDWIDTH": "200"}
+
+			_, err := d.CreateVolume(ctx, req)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(ptr.Deref(body.Properties.ProvisionedIOPerSec, 0)).To(gomega.Equal(int32(4000)))
+			gomega.Expect(ptr.Deref(body.Properties.ProvisionedThroughputMiBPerSec, 0)).To(gomega.Equal(int32(200)))
+		})
 	})
 
 	ginkgo.Describe("with a private endpoint", func() {

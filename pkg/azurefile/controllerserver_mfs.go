@@ -268,6 +268,9 @@ func (d *fileSharesResourceProvider) createVolume(ctx context.Context, req *csi.
 	if err := checkMFSParameterKeys(req.GetParameters(), "the StorageClass"); err != nil {
 		return nil, err
 	}
+	if err := checkMFSMutableParameters(req.GetMutableParameters()); err != nil {
+		return nil, err
+	}
 	if err := checkMFSParameterKeys(req.GetMutableParameters(), "the VolumeAttributesClass"); err != nil {
 		return nil, err
 	}

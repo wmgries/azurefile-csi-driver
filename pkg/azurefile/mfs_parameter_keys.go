@@ -47,3 +47,17 @@ func checkMFSParameterKeys(parameters map[string]string, source string) error {
 	}
 	return nil
 }
+
+// checkMFSMutableParameters enforces the documented VolumeAttributesClass allowlist on CreateVolume
+// (provisionedIOPS and provisionedBandwidth, case-insensitive) in sorted key order so unsupported keys
+// cannot override StorageClass access or naming policy at creation time.
+func checkMFSMutableParameters(mutableParams map[string]string) error {
+	for _, key := range slices.Sorted(maps.Keys(mutableParams)) {
+		switch strings.ToLower(key) {
+		case provisionedIopsField, provisionedBandwidthField:
+		default:
+			return status.Errorf(codes.InvalidArgument, "mutable parameter %q is not supported for %s: only provisionedIOPS and provisionedBandwidth are mutable", key, microsoftFileShares)
+		}
+	}
+	return nil
+}
