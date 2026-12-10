@@ -512,7 +512,7 @@ func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, cli
 	if err != nil {
 		if isMFSNotFound(err) {
 			klog.V(2).Infof("file share(%s) does not exist, skip deleting", id)
-			if lockErr := checkMFSLockContext(ctx, id.String()); lockErr != nil {
+			if lockErr := lock.VerifyHeld(ctx, id.String()); lockErr != nil {
 				return lockErr
 			}
 			for snapName := range lock.PendingSnapshots() {
@@ -520,7 +520,7 @@ func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, cli
 			}
 			// The file share can have been deleted outside the driver, and its private endpoint is then still there,
 			// so the private endpoint is still looked for.
-			return d.deleteMFSPrivateEndpoint(ctx, id, nil)
+			return d.deleteMFSPrivateEndpoint(ctx, lock, id, nil)
 		}
 		return toMFSStatusError(err, id.String())
 	}
@@ -546,26 +546,26 @@ func (d *fileSharesResourceProvider) deleteMFSFileShare(ctx context.Context, cli
 			return err
 		}
 		if shareGone {
-			if lockErr := checkMFSLockContext(ctx, id.String()); lockErr != nil {
+			if lockErr := lock.VerifyHeld(ctx, id.String()); lockErr != nil {
 				return lockErr
 			}
 			// The file share was deleted after the first read, and a file share with its name can be another one now,
 			// so no delete follows. Only the private endpoint is left, as for a file share that is gone at the first read.
 			klog.V(2).Infof("file share(%s) is gone, skip deleting", id)
-			return d.deleteMFSPrivateEndpoint(ctx, id, share)
+			return d.deleteMFSPrivateEndpoint(ctx, lock, id, share)
 		}
 	}
 
-	if lockErr := checkMFSLockContext(ctx, id.String()); lockErr != nil {
+	if lockErr := lock.VerifyHeld(ctx, id.String()); lockErr != nil {
 		return lockErr
 	}
 	// Differs from classic: the private endpoint of the file share is deleted with the file share. Classic never
 	// deletes a private endpoint, because one private endpoint serves every file share of a storage account.
-	if err := d.deleteMFSPrivateEndpoint(ctx, id, share); err != nil {
+	if err := d.deleteMFSPrivateEndpoint(ctx, lock, id, share); err != nil {
 		return err
 	}
 
-	if lockErr := checkMFSLockContext(ctx, id.String()); lockErr != nil {
+	if lockErr := lock.VerifyHeld(ctx, id.String()); lockErr != nil {
 		return lockErr
 	}
 	klog.V(2).Infof("begin to delete file share(%s)", id)

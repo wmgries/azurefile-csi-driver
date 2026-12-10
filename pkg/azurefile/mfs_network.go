@@ -222,7 +222,7 @@ func (d *fileSharesResourceProvider) findMFSPrivateEndpoints(id MFSVolumeID, sha
 // not the driver's, so the driver does not change it. The file share delete then fails, if the private endpoint
 // connects to this file share, and the customer must delete the private endpoint. share is nil when the file share does
 // not exist.
-func (d *fileSharesResourceProvider) deleteMFSPrivateEndpoint(ctx context.Context, id MFSVolumeID, share *armfileshares.FileShare) error {
+func (d *fileSharesResourceProvider) deleteMFSPrivateEndpoint(ctx context.Context, lock *mfsShareLock, id MFSVolumeID, share *armfileshares.FileShare) error {
 	endpoints := d.findMFSPrivateEndpoints(id, share)
 	if len(endpoints) == 0 {
 		return nil
@@ -256,7 +256,7 @@ func (d *fileSharesResourceProvider) deleteMFSPrivateEndpoint(ctx context.Contex
 			continue
 		}
 
-		if lockErr := checkMFSLockContext(ctx, id.String()); lockErr != nil {
+		if lockErr := lock.VerifyHeld(ctx, id.String()); lockErr != nil {
 			return lockErr
 		}
 		klog.V(2).Infof("begin to delete %s", endpoint)

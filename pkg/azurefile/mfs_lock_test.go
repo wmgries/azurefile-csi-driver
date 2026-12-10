@@ -210,8 +210,8 @@ func TestAcquireMFSShareLock_TransientRenewAndTTLExpiry(t *testing.T) {
 	}, 2*time.Second, 5*time.Millisecond)
 	assert.NoError(t, lockCtx.Err())
 
-	// Deadline must advance with renewal: at +70s (past original 60s TTL, within 25s+60s=85s), lockCtx stays alive.
-	t3 := start.Add(70 * time.Second)
+	// Deadline must advance with renewal: at +55s (past initial 40s local deadline, within 25s+40s=65s), lockCtx stays alive.
+	t3 := start.Add(55 * time.Second)
 	currentNow.Store(&t3)
 	require.Eventually(t, func() bool {
 		cur, getErr := kubeClient.CoordinationV1().Leases(ns).Get(ctx, leaseName, metav1.GetOptions{})
@@ -227,7 +227,7 @@ func TestAcquireMFSShareLock_TransientRenewAndTTLExpiry(t *testing.T) {
 	require.NoError(t, err)
 	lockCtx2 := lock2.Ctx()
 
-	expiredNow := start.Add(65 * time.Second)
+	expiredNow := start.Add(45 * time.Second)
 	currentNow.Store(&expiredNow)
 	select {
 	case <-lockCtx2.Done():
@@ -237,6 +237,67 @@ func TestAcquireMFSShareLock_TransientRenewAndTTLExpiry(t *testing.T) {
 	assert.ErrorIs(t, context.Cause(lockCtx2), errMFSLeaseLost)
 	assert.Contains(t, context.Cause(lockCtx2).Error(), "local TTL expired")
 	lock2.Release()
+}
+
+func TestMFSShareLock_SafetyMarginBeforeTakeover(t *testing.T) {
+	origNow := mfsLockNow
+	origTTL := mfsShareLeaseTTLSeconds
+	origMargin := mfsShareLeaseSafetyMargin
+	origInterval := mfsShareLeaseRenewInterval
+	t.Cleanup(func() {
+		mfsLockNow = origNow
+		mfsShareLeaseTTLSeconds = origTTL
+		mfsShareLeaseSafetyMargin = origMargin
+		mfsShareLeaseRenewInterval = origInterval
+	})
+	mfsShareLeaseTTLSeconds = 60
+	mfsShareLeaseSafetyMargin = 20 * time.Second
+	mfsShareLeaseRenewInterval = time.Hour
+
+	var currentNow atomic.Pointer[time.Time]
+	start := time.Date(2026, 12, 10, 22, 0, 0, 0, time.UTC)
+	currentNow.Store(&start)
+	mfsLockNow = func() time.Time { return *currentNow.Load() }
+
+	ctx := context.Background()
+	kubeClient := fake.NewSimpleClientset()
+	dA := NewFakeDriver()
+	dA.kubeClient = kubeClient
+	rpA := &fileSharesResourceProvider{Driver: dA}
+
+	dB := NewFakeDriver()
+	dB.kubeClient = kubeClient
+	rpB := &fileSharesResourceProvider{Driver: dB}
+
+	id := MFSVolumeID{SubscriptionID: "sub", ResourceGroup: "rg", Name: "share"}
+
+	lockA, err := rpA.acquireMFSShareLock(ctx, id, id.String())
+	require.NoError(t, err)
+	defer lockA.Release()
+
+	// At +39s (before 40s local safety-margin deadline), A still holds and B cannot take over.
+	t39 := start.Add(39 * time.Second)
+	currentNow.Store(&t39)
+	require.NoError(t, lockA.VerifyHeld(ctx, id.String()))
+	_, err = rpB.acquireMFSShareLock(ctx, id, id.String())
+	assert.Equal(t, codes.Aborted, status.Code(err))
+
+	// At +40s (exact TTL - safetyMargin), A self-aborts, while B is STILL blocked until +60s.
+	t40 := start.Add(40 * time.Second)
+	currentNow.Store(&t40)
+	err = lockA.VerifyHeld(ctx, id.String())
+	assert.Equal(t, codes.Aborted, status.Code(err))
+	assert.ErrorIs(t, context.Cause(lockA.Ctx()), errMFSLeaseLost)
+
+	_, err = rpB.acquireMFSShareLock(ctx, id, id.String())
+	assert.Equal(t, codes.Aborted, status.Code(err))
+
+	// At +60s (full TTL), B can finally take over.
+	t60 := start.Add(60 * time.Second)
+	currentNow.Store(&t60)
+	lockB, err := rpB.acquireMFSShareLock(ctx, id, id.String())
+	require.NoError(t, err)
+	lockB.Release()
 }
 
 func TestAcquireMFSShareLock_ConflictAndReleaseSafety(t *testing.T) {
@@ -685,15 +746,15 @@ var _ = ginkgo.Describe("Cross-replica MFS share lock", func() {
 		ginkgo.Entry("old AcquireTime with fresh RenewTime is still active", 10*time.Minute, 5*time.Second, false),
 	)
 
-	// Decisive two-driver lease-loss test: driverA lists empty snapshots, loses the Lease to driverB,
-	// cancels via renewMFSShareLease, and never calls deleteMFSPrivateEndpoint or shareClient.Delete.
-	ginkgo.It("cancels driverA DeleteVolume after empty snapshot list when lease transfers to driverB", func(ctx context.Context) {
+	// Decisive two-driver lease-loss test: driverA lists empty snapshots, loses the Lease to driverB
+	// before the background renewer fires (production 15s interval), and VerifyHeld synchronously aborts
+	// before deleteMFSPrivateEndpoint or shareClient.Delete is called (no waiting on <-callCtx.Done()).
+	ginkgo.It("aborts driverA DeleteVolume synchronously after empty snapshot list when lease transfers to driverB before renewal fires", func(ctx context.Context) {
 		origInterval := mfsShareLeaseRenewInterval
-		mfsShareLeaseRenewInterval = 10 * time.Millisecond
+		mfsShareLeaseRenewInterval = time.Hour
 		ginkgo.DeferCleanup(func() {
 			mfsShareLeaseRenewInterval = origInterval
 		})
-
 		// Enforce holder conflict on Lease Update (since fake.Clientset ignores ResourceVersion).
 		kubeClient.PrependReactor("update", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
 			upd := action.(k8stesting.UpdateAction)
@@ -724,13 +785,15 @@ var _ = ginkgo.Describe("Cross-replica MFS share lock", func() {
 		}
 
 		// driverA has zero expectations on shareClient.Delete or private endpoint deletion.
+		var capturedLockCtx context.Context
 		driverA.computeFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(driverA.shareClient, nil)
 		driverA.computeFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(driverA.snapshotClient, nil)
 		gomock.InOrder(
 			driverA.shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil),
 			driverA.snapshotClient.EXPECT().List(gomock.Any(), "other-rg", "pvc-1234").DoAndReturn(
 				func(callCtx context.Context, _, _ string) ([]*armfileshares.FileShareSnapshot, error) {
-					// Transfer Lease to driverB by deleting driverA's Lease and acquiring on driverB.
+					capturedLockCtx = callCtx
+					// Transfer Lease to driverB and return immediately without waiting for background cancellation.
 					gomega.Expect(kubeClient.CoordinationV1().Leases(leaseNS).Delete(ctx, leaseName, metav1.DeleteOptions{})).To(gomega.Succeed())
 					_, err := kubeClient.CoordinationV1().Leases(leaseNS).Create(ctx, &coordinationv1.Lease{
 						ObjectMeta: metav1.ObjectMeta{Name: leaseName},
@@ -742,18 +805,15 @@ var _ = ginkgo.Describe("Cross-replica MFS share lock", func() {
 						},
 					}, metav1.CreateOptions{})
 					gomega.Expect(err).NotTo(gomega.HaveOccurred())
-
-					select {
-					case <-callCtx.Done():
-					case <-time.After(2 * time.Second):
-						ginkgo.Fail("expected driverA lockCtx to cancel after losing Lease")
-					}
 					return nil, nil
 				}),
 		)
 
 		_, err := driverA.driver.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: shareHandle + "#pvc-1234"})
 		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Aborted))
+		gomega.Expect(capturedLockCtx.Err()).To(gomega.HaveOccurred())
+		gomega.Expect(errors.Is(context.Cause(capturedLockCtx), errMFSLeaseLost)).To(gomega.BeTrue())
+		gomega.Expect(context.Cause(capturedLockCtx).Error()).To(gomega.ContainSubstring("ownership transferred to driver-b-holder"))
 
 		// driverB's Lease must remain intact, and driverA's local lock must be released.
 		cur, getErr := kubeClient.CoordinationV1().Leases(leaseNS).Get(ctx, leaseName, metav1.GetOptions{})

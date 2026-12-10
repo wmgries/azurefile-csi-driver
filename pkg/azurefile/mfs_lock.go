@@ -51,10 +51,24 @@ const (
 
 var (
 	mfsShareLeaseTTLSeconds    int32 = 60
-	mfsShareLeaseRenewInterval       = 20 * time.Second
+	mfsShareLeaseSafetyMargin        = 20 * time.Second
+	mfsShareLeaseRenewInterval       = 15 * time.Second
 	mfsLockNow                       = func() time.Time { return time.Now().UTC() }
 	errMFSLeaseLost                  = errors.New("MFS share lock lease lost")
 )
+
+// mfsLocalLeaseDuration returns the local self-cancellation horizon for a Lease TTL,
+// leaving mfsShareLeaseSafetyMargin before any peer can consider the Lease expired.
+func mfsLocalLeaseDuration(ttl int32) time.Duration {
+	ttlDuration := time.Duration(ttl) * time.Second
+	if mfsShareLeaseSafetyMargin > 0 && ttlDuration > mfsShareLeaseSafetyMargin {
+		return ttlDuration - mfsShareLeaseSafetyMargin
+	}
+	if ttlDuration > 0 {
+		return ttlDuration / 2
+	}
+	return 0
+}
 
 func checkMFSLockContext(ctx context.Context, errTarget string) error {
 	if cause := context.Cause(ctx); errors.Is(cause, errMFSLeaseLost) {
@@ -128,6 +142,7 @@ type mfsShareLock struct {
 
 	leaseMu      sync.Mutex
 	leaseClient  coordinationclientv1.LeaseInterface
+	leaseName    string
 	holderID     string
 	cancelLock   context.CancelCauseFunc
 	current      *coordinationv1.Lease
@@ -191,6 +206,67 @@ func (l *mfsShareLock) ClearPendingSnapshot(name string) {
 		delete(l.pending, name)
 		l.dirty = true
 	}
+}
+
+// VerifyHeld synchronously confirms that the caller still holds the Kubernetes Lease
+// and has not crossed its local safety-margin deadline.
+func (l *mfsShareLock) VerifyHeld(ctx context.Context, errTarget string) error {
+	if l == nil {
+		return nil
+	}
+	if lockErr := checkMFSLockContext(l.ctx, errTarget); lockErr != nil {
+		return lockErr
+	}
+	if l.leaseClient == nil {
+		return nil
+	}
+
+	l.leaseMu.Lock()
+	deadline := l.deadline
+	leaseName := l.leaseName
+	l.leaseMu.Unlock()
+
+	remaining := deadline.Sub(mfsLockNow())
+	if remaining <= 0 {
+		l.cancelLock(fmt.Errorf("%w: local TTL expired", errMFSLeaseLost))
+		return status.Errorf(codes.Aborted, "lost lock lease for %s: local TTL expired", errTarget)
+	}
+
+	getCtx, cancelGet := context.WithTimeout(ctx, remaining)
+	defer cancelGet()
+	cur, err := l.leaseClient.Get(getCtx, leaseName, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			l.cancelLock(fmt.Errorf("%w: %v", errMFSLeaseLost, err))
+			return status.Errorf(codes.Aborted, "lost lock lease for %s: %v", errTarget, err)
+		}
+		if lockErr := checkMFSLockContext(l.ctx, errTarget); lockErr != nil {
+			return lockErr
+		}
+		if !mfsLockNow().Before(deadline) {
+			l.cancelLock(fmt.Errorf("%w: local TTL expired", errMFSLeaseLost))
+			return status.Errorf(codes.Aborted, "lost lock lease for %s: local TTL expired", errTarget)
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return status.FromContextError(ctxErr).Err()
+		}
+		return status.Errorf(codes.Unavailable, "failed to verify lock lease %s for %s: %v", leaseName, errTarget, err)
+	}
+
+	if actualHolder := ptr.Deref(cur.Spec.HolderIdentity, ""); actualHolder != l.holderID {
+		l.cancelLock(fmt.Errorf("%w: ownership transferred to %s", errMFSLeaseLost, actualHolder))
+		return status.Errorf(codes.Aborted, "lost lock lease for %s: ownership transferred to %s", errTarget, actualHolder)
+	}
+
+	l.leaseMu.Lock()
+	currentDeadline := l.deadline
+	l.leaseMu.Unlock()
+	now := mfsLockNow()
+	if !now.Before(currentDeadline) || isMFSLeaseExpired(cur, now) {
+		l.cancelLock(fmt.Errorf("%w: local TTL expired", errMFSLeaseLost))
+		return status.Errorf(codes.Aborted, "lost lock lease for %s: local TTL expired", errTarget)
+	}
+	return nil
 }
 
 // PersistPendingSnapshot writes snapshot intent to the Lease before calling Azure.
@@ -446,10 +522,11 @@ func (d *fileSharesResourceProvider) acquireMFSShareLock(ctx context.Context, id
 		ctx:         lockCtx,
 		pending:     pending,
 		leaseClient: leaseClient,
+		leaseName:   leaseName,
 		holderID:    holderID,
 		cancelLock:  cancelLock,
 		current:     held,
-		deadline:    lastRenewTime.Add(time.Duration(ttl) * time.Second),
+		deadline:    lastRenewTime.Add(mfsLocalLeaseDuration(ttl)),
 	}
 	go renewMFSShareLease(renewCtx, lock, ttl, renewDone)
 
@@ -487,7 +564,7 @@ func renewMFSShareLease(
 	ticker := time.NewTicker(mfsShareLeaseRenewInterval)
 	defer ticker.Stop()
 
-	ttlDuration := time.Duration(ttl) * time.Second
+	localTTL := mfsLocalLeaseDuration(ttl)
 	lock.leaseMu.Lock()
 	deadline := lock.deadline
 	leaseName := lock.current.Name
@@ -554,7 +631,7 @@ func renewMFSShareLease(
 				continue
 			}
 			lock.current = updated
-			lock.deadline = attemptTime.Add(ttlDuration)
+			lock.deadline = attemptTime.Add(localTTL)
 			newDeadline := lock.deadline
 			lock.leaseMu.Unlock()
 			if !expiryTimer.Stop() {
