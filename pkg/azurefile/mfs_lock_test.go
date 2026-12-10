@@ -349,16 +349,64 @@ func TestReleaseMFSLease_UnparseableAnnotationAndConflictRetry(t *testing.T) {
 	assert.True(t, apierrors.IsNotFound(err))
 }
 
-func TestMFSShareLock_PendingCapEviction(t *testing.T) {
+func TestMFSShareLock_PendingCapFailClosed(t *testing.T) {
 	lock := &mfsShareLock{}
 	base := time.Date(2026, 12, 9, 20, 0, 0, 0, time.UTC)
-	for i := 0; i < mfsMaxPendingSnapshots+1; i++ {
-		lock.SetPendingSnapshot(string(rune('a'+i/26))+string(rune('a'+i%26)), base.Add(time.Duration(i)*time.Second))
+	for i := 0; i < mfsMaxPendingSnapshots; i++ {
+		require.NoError(t, lock.SetPendingSnapshot(string(rune('a'+i/26))+string(rune('a'+i%26)), base.Add(time.Duration(i)*time.Second)))
 	}
+	err := lock.SetPendingSnapshot("zz", base.Add(time.Hour))
+	assert.Equal(t, codes.ResourceExhausted, status.Code(err))
+
 	pending := lock.PendingSnapshots()
 	assert.Len(t, pending, mfsMaxPendingSnapshots)
 	_, hasOldest := pending["aa"]
-	assert.False(t, hasOldest, "oldest pending snapshot must be evicted at cap")
+	assert.True(t, hasOldest, "oldest pending snapshot must not be evicted at cap")
+	_, hasRejected := pending["zz"]
+	assert.False(t, hasRejected)
+
+	// Re-recording an already-pending snapshot at cap must succeed.
+	require.NoError(t, lock.SetPendingSnapshot("aa", base.Add(2*time.Hour)))
+	assert.Len(t, lock.PendingSnapshots(), mfsMaxPendingSnapshots)
+	assert.Equal(t, base.Add(2*time.Hour), lock.PendingSnapshots()["aa"])
+}
+
+func TestPersistClearPendingSnapshot(t *testing.T) {
+	ctx := context.Background()
+	kubeClient := fake.NewSimpleClientset()
+	d := NewFakeDriver()
+	d.kubeClient = kubeClient
+	rp := &fileSharesResourceProvider{Driver: d}
+	id := MFSVolumeID{SubscriptionID: "sub", ResourceGroup: "rg", Name: "share"}
+	leaseName := mfsShareLeaseName(id)
+	ns := mfsLeaseNamespace(d)
+
+	lock, err := rp.acquireMFSShareLock(ctx, id, id.String())
+	require.NoError(t, err)
+	defer lock.Release()
+
+	now := time.Date(2026, 12, 10, 20, 0, 0, 0, time.UTC)
+	require.NoError(t, lock.PersistPendingSnapshot(ctx, "snap-1", now, id.String()))
+	require.NoError(t, lock.PersistPendingSnapshot(ctx, "snap-2", now, id.String()))
+
+	// Clearing a non-pending name must issue zero Lease updates.
+	var updates atomic.Int32
+	kubeClient.PrependReactor("update", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+		updates.Add(1)
+		return false, nil, nil
+	})
+	require.NoError(t, lock.PersistClearPendingSnapshot(ctx, "snap-other", id.String()))
+	assert.Equal(t, int32(0), updates.Load())
+
+	// Clearing snap-1 must preserve snap-2.
+	require.NoError(t, lock.PersistClearPendingSnapshot(ctx, "snap-1", id.String()))
+	assert.Equal(t, int32(1), updates.Load())
+	cur, err := kubeClient.CoordinationV1().Leases(ns).Get(ctx, leaseName, metav1.GetOptions{})
+	require.NoError(t, err)
+	parsed, err := parseMFSPendingSnapshots(cur.Annotations)
+	require.NoError(t, err)
+	assert.NotContains(t, parsed, "snap-1")
+	assert.Contains(t, parsed, "snap-2")
 }
 
 func TestMFSShareLock_ConcurrentRenewAndPersistPendingSnapshot(t *testing.T) {
@@ -808,7 +856,7 @@ var _ = ginkgo.Describe("Cross-replica MFS share lock", func() {
 		ginkgo.Entry("Canceled", context.Canceled, codes.OK),
 	)
 
-	ginkgo.It("reconciles pending snapshot in DeleteVolume: blocks when Get finds snapshot, aborts during grace window on 404, deletes after grace window", func(ctx context.Context) {
+	ginkgo.It("reconciles pending snapshot in DeleteVolume: never clears 404 on TTL, resolves only via DeleteSnapshot", func(ctx context.Context) {
 		origNow := mfsLockNow
 		ginkgo.DeferCleanup(func() {
 			mfsLockNow = origNow
@@ -845,16 +893,21 @@ var _ = ginkgo.Describe("Cross-replica MFS share lock", func() {
 		_, err = driverB.driver.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: shareHandle + "#pvc-1234"})
 		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Internal))
 
-		// 2. Get 404 inside grace window returns Aborted without deleting share or clearing pending snapshot.
+		// 2. Get 404 after advancing clock well past Lease TTL STILL refuses DeleteVolume (no auto-clear on elapsed time).
+		now = now.Add(1 * time.Hour)
 		driverB.computeFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(driverB.shareClient, nil)
 		driverB.computeFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(driverB.snapshotClient, nil)
 		driverB.shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil)
 		driverB.snapshotClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234", "snap-1").
 			Return(nil, newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found."))
 		_, err = driverB.driver.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: shareHandle + "#pvc-1234"})
-		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Aborted))
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.FailedPrecondition))
 
-		// 3. Get finds snapshot -> FailedPrecondition (before List is even called).
+		lease, getErr := kubeClient.CoordinationV1().Leases(leaseNS).Get(ctx, leaseName, metav1.GetOptions{})
+		gomega.Expect(getErr).NotTo(gomega.HaveOccurred())
+		gomega.Expect(lease.Annotations[mfsPendingSnapshotsAnnotation]).To(gomega.ContainSubstring(`"snap-1"`))
+
+		// 3. Get finds snapshot -> FailedPrecondition.
 		driverB.computeFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(driverB.shareClient, nil)
 		driverB.computeFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(driverB.snapshotClient, nil)
 		driverB.shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil)
@@ -863,14 +916,30 @@ var _ = ginkgo.Describe("Cross-replica MFS share lock", func() {
 		_, err = driverB.driver.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: shareHandle + "#pvc-1234"})
 		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.FailedPrecondition))
 
-		// 4. After grace window elapses and Get returns 404, DeleteVolume clears pending snapshot, lists empty, deletes share and Lease.
-		now = now.Add(2 * time.Minute)
+		// 4. DeleteSnapshot failing with 500 preserves snap-1; DeleteSnapshot returning 404 clears snap-1 and unblocks DeleteVolume.
+		driverB.computeFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(driverB.snapshotClient, nil)
+		driverB.snapshotClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234", "snap-1").
+			Return(newTestARMError(http.StatusInternalServerError, "InternalServerError", "boom"))
+		_, err = driverB.driver.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{
+			SnapshotId: shareHandle + "/fileShareSnapshots/snap-1",
+		})
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Internal))
+		lease, getErr = kubeClient.CoordinationV1().Leases(leaseNS).Get(ctx, leaseName, metav1.GetOptions{})
+		gomega.Expect(getErr).NotTo(gomega.HaveOccurred())
+		gomega.Expect(lease.Annotations[mfsPendingSnapshotsAnnotation]).To(gomega.ContainSubstring(`"snap-1"`))
+
+		driverB.computeFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(driverB.snapshotClient, nil)
+		driverB.snapshotClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234", "snap-1").
+			Return(newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found."))
+		_, err = driverB.driver.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{
+			SnapshotId: shareHandle + "/fileShareSnapshots/snap-1",
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
 		driverB.computeFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(driverB.shareClient, nil)
 		driverB.computeFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(driverB.snapshotClient, nil)
 		gomock.InOrder(
 			driverB.shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil),
-			driverB.snapshotClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234", "snap-1").
-				Return(nil, newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found.")),
 			driverB.snapshotClient.EXPECT().List(gomock.Any(), "other-rg", "pvc-1234").Return(nil, nil),
 			driverB.shareClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234").Return(nil),
 		)
@@ -880,6 +949,88 @@ var _ = ginkgo.Describe("Cross-replica MFS share lock", func() {
 		allLeases, listErr := kubeClient.CoordinationV1().Leases(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 		gomega.Expect(listErr).NotTo(gomega.HaveOccurred())
 		gomega.Expect(allLeases.Items).To(gomega.BeEmpty())
+	})
+
+	ginkgo.It("blocks DeleteSnapshot on driverB while CreateSnapshot holds the Lease on driverA, and clears marker on nil Delete", func(ctx context.Context) {
+		share := &armfileshares.FileShare{
+			Tags: map[string]*string{consts.CreatedByTag: to.Ptr("azure"), mfsVolumeNameTag: to.Ptr("pvc-1234")},
+			Properties: &armfileshares.FileShareProperties{
+				ProvisionedStorageGiB: to.Ptr(int32(32)),
+			},
+		}
+		var contendedDeleteSnapErr error
+		driverA.computeFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(driverA.shareClient, nil)
+		driverA.computeFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(driverA.snapshotClient, nil)
+		driverA.shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil)
+		driverA.snapshotClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234", "snap-1").
+			Return(nil, newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found."))
+		driverA.snapshotClient.EXPECT().CreateOrUpdate(gomock.Any(), "other-rg", "pvc-1234", "snap-1", gomock.Any()).
+			DoAndReturn(func(callCtx context.Context, _, _, _ string, _ armfileshares.FileShareSnapshot) (*armfileshares.FileShareSnapshot, error) {
+				_, contendedDeleteSnapErr = driverB.driver.DeleteSnapshot(callCtx, &csi.DeleteSnapshotRequest{
+					SnapshotId: shareHandle + "/fileShareSnapshots/snap-1",
+				})
+				return nil, context.DeadlineExceeded
+			})
+
+		_, err := driverA.driver.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
+			SourceVolumeId: shareHandle + "#pvc-1234",
+			Name:           "snap-1",
+		})
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.DeadlineExceeded))
+		gomega.Expect(status.Code(contendedDeleteSnapErr)).To(gomega.Equal(codes.Aborted))
+
+		// Successful (nil) DeleteSnapshot clears snap-1 and deletes the Lease.
+		driverB.computeFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(driverB.snapshotClient, nil)
+		driverB.snapshotClient.EXPECT().Delete(gomock.Any(), "other-rg", "pvc-1234", "snap-1").Return(nil)
+		_, err = driverB.driver.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{
+			SnapshotId: shareHandle + "/fileShareSnapshots/snap-1",
+		})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		allLeases, listErr := kubeClient.CoordinationV1().Leases(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+		gomega.Expect(listErr).NotTo(gomega.HaveOccurred())
+		gomega.Expect(allLeases.Items).To(gomega.BeEmpty())
+	})
+
+	ginkgo.It("fails closed at mfsMaxPendingSnapshots without evicting or calling Azure CreateOrUpdate", func(ctx context.Context) {
+		pending := make(map[string]time.Time, mfsMaxPendingSnapshots)
+		t0 := time.Date(2026, 12, 10, 20, 0, 0, 0, time.UTC)
+		for i := 0; i < mfsMaxPendingSnapshots; i++ {
+			pending["snap-"+strconv.Itoa(i)] = t0.Add(time.Duration(i) * time.Second)
+		}
+		_, err := kubeClient.CoordinationV1().Leases(leaseNS).Create(ctx, &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        leaseName,
+				Annotations: map[string]string{mfsPendingSnapshotsAnnotation: encodeMFSPendingSnapshots(pending)},
+			},
+		}, metav1.CreateOptions{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		share := &armfileshares.FileShare{
+			Tags: map[string]*string{consts.CreatedByTag: to.Ptr("azure"), mfsVolumeNameTag: to.Ptr("pvc-1234")},
+			Properties: &armfileshares.FileShareProperties{
+				ProvisionedStorageGiB: to.Ptr(int32(32)),
+			},
+		}
+		driverA.computeFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(driverA.shareClient, nil)
+		driverA.computeFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(driverA.snapshotClient, nil)
+		driverA.shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil)
+		driverA.snapshotClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234", "snap-new").
+			Return(nil, newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found."))
+
+		_, err = driverA.driver.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
+			SourceVolumeId: shareHandle + "#pvc-1234",
+			Name:           "snap-new",
+		})
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.ResourceExhausted))
+
+		lease, getErr := kubeClient.CoordinationV1().Leases(leaseNS).Get(ctx, leaseName, metav1.GetOptions{})
+		gomega.Expect(getErr).NotTo(gomega.HaveOccurred())
+		parsed, parseErr := parseMFSPendingSnapshots(lease.Annotations)
+		gomega.Expect(parseErr).NotTo(gomega.HaveOccurred())
+		gomega.Expect(parsed).To(gomega.HaveLen(mfsMaxPendingSnapshots))
+		gomega.Expect(parsed).To(gomega.HaveKey("snap-0"))
+		gomega.Expect(parsed).NotTo(gomega.HaveKey("snap-new"))
 	})
 
 	// Decisive R3 #1 crash test: intent is persisted on the Lease BEFORE CreateOrUpdate runs,

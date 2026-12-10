@@ -2145,6 +2145,7 @@ var _ = ginkgo.Describe("DeleteSnapshot for Microsoft.FileShares", func() {
 		computeClientFactory = mock_azclient.NewMockClientFactory(ctrl)
 		d = NewFakeDriver()
 		d.enableMicrosoftFileShares = true
+		d.kubeconfig = noNeedKubeConfig
 		d.cloud = &storage.AccountRepo{ComputeClientFactory: computeClientFactory}
 		d.cloud.SubscriptionID = "cloud-sub"
 		d.cloud.ResourceGroup = "cloud-rg"

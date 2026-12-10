@@ -1017,7 +1017,7 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 	if lockErr := checkMFSLockContext(lockCtx, sourceVolumeID); lockErr != nil {
 		return nil, lockErr
 	}
-	if err := lock.PersistPendingSnapshot(lockCtx, snapshotName, mfsLockNow().Add(time.Duration(mfsShareLeaseTTLSeconds)*time.Second), sourceVolumeID); err != nil {
+	if err := lock.PersistPendingSnapshot(lockCtx, snapshotName, mfsLockNow(), sourceVolumeID); err != nil {
 		return nil, err
 	}
 	klog.V(2).Infof("begin to create snapshot(%s)", snapshotID)
@@ -1031,9 +1031,7 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 		if lockErr := checkMFSLockContext(lockCtx, sourceVolumeID); lockErr != nil {
 			return nil, lockErr
 		}
-		if isAmbiguousSnapshotCreateError(lockCtx, err) {
-			lock.SetPendingSnapshot(snapshotName, mfsLockNow().Add(time.Duration(mfsShareLeaseTTLSeconds)*time.Second))
-		} else {
+		if !isAmbiguousSnapshotCreateError(lockCtx, err) {
 			lock.ClearPendingSnapshot(snapshotName)
 		}
 		return nil, toMFSStatusError(err, snapshotID.String())
@@ -1083,17 +1081,15 @@ func reconcileMFSPendingSnapshots(ctx context.Context, snapshotClient fileshares
 		return nil
 	}
 	for _, snapName := range slices.Sorted(maps.Keys(pending)) {
-		notBefore := pending[snapName]
 		_, err := snapshotClient.Get(ctx, id.ResourceGroup, id.Name, snapName)
 		if err == nil {
 			return status.Errorf(codes.FailedPrecondition, "cannot delete file share %s because it has snapshot %q: delete the snapshot first", id, snapName)
 		}
 		if isMFSNotFound(err) {
-			if mfsLockNow().Before(notBefore) {
-				return status.Errorf(codes.Aborted, "snapshot %q of file share %s may still be creating after an earlier timeout; retry delete", snapName, id)
-			}
-			lock.ClearPendingSnapshot(snapName)
-			continue
+			return status.Errorf(codes.FailedPrecondition, "cannot delete file share %s because snapshot %q has an unresolved create outcome: retry CreateSnapshot or run DeleteSnapshot to resolve it", id, snapName)
+		}
+		if lockErr := checkMFSLockContext(ctx, id.String()); lockErr != nil {
+			return lockErr
 		}
 		return toMFSStatusError(err, id.String())
 	}
@@ -1130,8 +1126,8 @@ func newMFSCreateSnapshotResponse(snapshot *armfileshares.FileShareSnapshot, id 
 }
 
 // deleteSnapshot deletes the snapshot of a file share that a snapshot ID names, and waits for the
-// delete. A snapshot that does not exist counts as deleted. As in classic, there is no lock and no check of the
-// driver capabilities.
+// delete. A snapshot that does not exist counts as deleted. It acquires the per-share lock so a
+// confirmed deletion can safely clear any pending-snapshot marker on the share's Lease.
 //
 // Differs from classic: the secrets of the request are not used. Classic deletes the snapshot through the data plane
 // when the request has secrets, and a file share of this provider has no account key for that.
@@ -1144,6 +1140,13 @@ func (d *fileSharesResourceProvider) deleteSnapshot(ctx context.Context, req *cs
 	if err != nil {
 		return nil, err
 	}
+
+	lock, err := d.acquireMFSShareLock(ctx, id.Share, snapshotID)
+	if err != nil {
+		return nil, err
+	}
+	defer lock.Release()
+	lockCtx := lock.Ctx()
 
 	mc := newMFSMetricContext("controller_delete_snapshot").WithBasicVolumeInfo(id.Share.ResourceGroup, id.Share.SubscriptionID, d.Name)
 	// Differs from classic: a snapshot that does not exist counts as a success of the operation. Classic records it as a failure.
@@ -1162,13 +1165,19 @@ func (d *fileSharesResourceProvider) deleteSnapshot(ctx context.Context, req *cs
 	// resource group does not exist, or that the file share is not provisioned yet, so there is no snapshot to delete.
 	// Differs from classic: a 404 that isMFSNotFound accepts is success, and each other ARM error has its own gRPC code.
 	// Classic matches the text ShareSnapshotNotFound for success and returns Internal for every other error.
-	if err := client.Delete(ctx, id.Share.ResourceGroup, id.Share.Name, id.Snapshot); err != nil {
+	if err := client.Delete(lockCtx, id.Share.ResourceGroup, id.Share.Name, id.Snapshot); err != nil {
+		if lockErr := checkMFSLockContext(lockCtx, snapshotID); lockErr != nil {
+			return nil, lockErr
+		}
 		if !isMFSNotFound(err) {
 			return nil, toMFSStatusError(err, id.String())
 		}
 		klog.Warningf("DeleteSnapshot(%s) failed with error(%v), return as success", id, err)
-		return &csi.DeleteSnapshotResponse{}, nil
+	} else {
+		klog.V(2).Infof("delete snapshot %s successfully in %s", id, time.Since(start).Round(time.Millisecond))
 	}
-	klog.V(2).Infof("delete snapshot %s successfully in %s", id, time.Since(start).Round(time.Millisecond))
+	if err := lock.PersistClearPendingSnapshot(lockCtx, id.Snapshot, snapshotID); err != nil {
+		return nil, err
+	}
 	return &csi.DeleteSnapshotResponse{}, nil
 }

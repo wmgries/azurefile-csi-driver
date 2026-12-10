@@ -157,29 +157,28 @@ func (l *mfsShareLock) PendingSnapshots() map[string]time.Time {
 	return maps.Clone(l.pending)
 }
 
-func (l *mfsShareLock) SetPendingSnapshot(name string, notBefore time.Time) {
+func insertMFSPendingSnapshot(pending map[string]time.Time, name string, recordedAt time.Time) error {
+	if _, exists := pending[name]; !exists && len(pending) >= mfsMaxPendingSnapshots {
+		return status.Errorf(codes.ResourceExhausted, "share has reached the maximum of %d unresolved pending snapshots", mfsMaxPendingSnapshots)
+	}
+	pending[name] = recordedAt.UTC()
+	return nil
+}
+
+func (l *mfsShareLock) SetPendingSnapshot(name string, recordedAt time.Time) error {
 	if l == nil || name == "" {
-		return
+		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.pending == nil {
 		l.pending = make(map[string]time.Time)
 	}
-	if _, exists := l.pending[name]; !exists && len(l.pending) >= mfsMaxPendingSnapshots {
-		// Evict oldest entry if at cap.
-		var oldest string
-		var oldestTime time.Time
-		for k, v := range l.pending {
-			if oldest == "" || v.Before(oldestTime) {
-				oldest, oldestTime = k, v
-			}
-		}
-		klog.Warningf("evicting oldest pending snapshot %q from lock lease at cap (%d)", oldest, mfsMaxPendingSnapshots)
-		delete(l.pending, oldest)
+	if err := insertMFSPendingSnapshot(l.pending, name, recordedAt); err != nil {
+		return err
 	}
-	l.pending[name] = notBefore.UTC()
 	l.dirty = true
+	return nil
 }
 
 func (l *mfsShareLock) ClearPendingSnapshot(name string) {
@@ -195,17 +194,44 @@ func (l *mfsShareLock) ClearPendingSnapshot(name string) {
 }
 
 // PersistPendingSnapshot writes snapshot intent to the Lease before calling Azure.
-// It serializes with renewMFSShareLease via leaseMu and refuses to mutate in-memory
-// pending state if the Lease update fails.
-func (l *mfsShareLock) PersistPendingSnapshot(ctx context.Context, name string, notBefore time.Time, errTarget string) error {
+// It fails closed at mfsMaxPendingSnapshots and serializes with renewMFSShareLease via leaseMu.
+func (l *mfsShareLock) PersistPendingSnapshot(ctx context.Context, name string, recordedAt time.Time, errTarget string) error {
 	if l == nil || name == "" {
 		return nil
 	}
 	if l.leaseClient == nil {
-		l.SetPendingSnapshot(name, notBefore)
-		return nil
+		return l.SetPendingSnapshot(name, recordedAt)
 	}
 
+	candidate := l.PendingSnapshots()
+	if candidate == nil {
+		candidate = make(map[string]time.Time)
+	}
+	if err := insertMFSPendingSnapshot(candidate, name, recordedAt); err != nil {
+		return err
+	}
+	return l.persistPendingMap(ctx, candidate, fmt.Sprintf("persist pending snapshot %q", name), errTarget)
+}
+
+// PersistClearPendingSnapshot durably removes name from the Lease's pending-snapshots annotation
+// before DeleteSnapshot returns success. It is a no-op when name is not pending.
+func (l *mfsShareLock) PersistClearPendingSnapshot(ctx context.Context, name, errTarget string) error {
+	if l == nil || name == "" {
+		return nil
+	}
+	candidate := l.PendingSnapshots()
+	if _, exists := candidate[name]; !exists {
+		return nil
+	}
+	if l.leaseClient == nil {
+		l.ClearPendingSnapshot(name)
+		return nil
+	}
+	delete(candidate, name)
+	return l.persistPendingMap(ctx, candidate, fmt.Sprintf("clear pending snapshot %q", name), errTarget)
+}
+
+func (l *mfsShareLock) persistPendingMap(ctx context.Context, candidate map[string]time.Time, action, errTarget string) error {
 	l.leaseMu.Lock()
 	defer l.leaseMu.Unlock()
 
@@ -213,23 +239,6 @@ func (l *mfsShareLock) PersistPendingSnapshot(ctx context.Context, name string, 
 		l.cancelLock(fmt.Errorf("%w: local TTL expired", errMFSLeaseLost))
 		return status.Errorf(codes.Aborted, "lost lock lease for %s: local TTL expired", errTarget)
 	}
-
-	candidate := l.PendingSnapshots()
-	if candidate == nil {
-		candidate = make(map[string]time.Time)
-	}
-	if _, exists := candidate[name]; !exists && len(candidate) >= mfsMaxPendingSnapshots {
-		var oldest string
-		var oldestTime time.Time
-		for k, v := range candidate {
-			if oldest == "" || v.Before(oldestTime) {
-				oldest, oldestTime = k, v
-			}
-		}
-		klog.Warningf("evicting oldest pending snapshot %q from lock lease at cap (%d)", oldest, mfsMaxPendingSnapshots)
-		delete(candidate, oldest)
-	}
-	candidate[name] = notBefore.UTC()
 
 	attemptCtx, cancelAttempt := context.WithDeadline(ctx, l.deadline)
 	defer cancelAttempt()
@@ -258,10 +267,14 @@ func (l *mfsShareLock) PersistPendingSnapshot(ctx context.Context, name string, 
 	}
 
 	next := l.current.DeepCopy()
-	if next.Annotations == nil {
-		next.Annotations = make(map[string]string)
+	if len(candidate) == 0 {
+		delete(next.Annotations, mfsPendingSnapshotsAnnotation)
+	} else {
+		if next.Annotations == nil {
+			next.Annotations = make(map[string]string)
+		}
+		next.Annotations[mfsPendingSnapshotsAnnotation] = encodeMFSPendingSnapshots(candidate)
 	}
-	next.Annotations[mfsPendingSnapshotsAnnotation] = encodeMFSPendingSnapshots(candidate)
 	updated, err := l.leaseClient.Update(attemptCtx, next, metav1.UpdateOptions{})
 	if err != nil {
 		if apierrors.IsConflict(err) || apierrors.IsNotFound(err) {
@@ -275,7 +288,7 @@ func (l *mfsShareLock) PersistPendingSnapshot(ctx context.Context, name string, 
 			return status.FromContextError(ctxErr).Err()
 		}
 		l.needsRefetch = true
-		return status.Errorf(codes.Unavailable, "failed to persist pending snapshot %q on lock lease %s: %v", name, l.current.Name, err)
+		return status.Errorf(codes.Unavailable, "failed to %s on lock lease %s: %v", action, l.current.Name, err)
 	}
 	l.current = updated
 	l.mu.Lock()
