@@ -1017,6 +1017,9 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 	if lockErr := checkMFSLockContext(lockCtx, sourceVolumeID); lockErr != nil {
 		return nil, lockErr
 	}
+	if err := lock.PersistPendingSnapshot(lockCtx, snapshotName, mfsLockNow().Add(time.Duration(mfsShareLeaseTTLSeconds)*time.Second), sourceVolumeID); err != nil {
+		return nil, err
+	}
 	klog.V(2).Infof("begin to create snapshot(%s)", snapshotID)
 	start := time.Now()
 	// Differs from classic: the driver does not switch to the data plane when ARM throttles. The error is Unavailable,
@@ -1030,6 +1033,8 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 		}
 		if isAmbiguousSnapshotCreateError(lockCtx, err) {
 			lock.SetPendingSnapshot(snapshotName, mfsLockNow().Add(time.Duration(mfsShareLeaseTTLSeconds)*time.Second))
+		} else {
+			lock.ClearPendingSnapshot(snapshotName)
 		}
 		return nil, toMFSStatusError(err, snapshotID.String())
 	}

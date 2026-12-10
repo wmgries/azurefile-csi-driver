@@ -21,7 +21,9 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -357,6 +359,83 @@ func TestMFSShareLock_PendingCapEviction(t *testing.T) {
 	assert.Len(t, pending, mfsMaxPendingSnapshots)
 	_, hasOldest := pending["aa"]
 	assert.False(t, hasOldest, "oldest pending snapshot must be evicted at cap")
+}
+
+func TestMFSShareLock_ConcurrentRenewAndPersistPendingSnapshot(t *testing.T) {
+	origInterval := mfsShareLeaseRenewInterval
+	origTTL := mfsShareLeaseTTLSeconds
+	t.Cleanup(func() {
+		mfsShareLeaseRenewInterval = origInterval
+		mfsShareLeaseTTLSeconds = origTTL
+	})
+	mfsShareLeaseRenewInterval = 5 * time.Millisecond
+	mfsShareLeaseTTLSeconds = 60
+
+	ctx := context.Background()
+	kubeClient := fake.NewSimpleClientset()
+
+	// Enforce ResourceVersion optimistic concurrency on create/update.
+	var rvSeq atomic.Int64
+	var rvMu sync.Mutex
+	kubeClient.PrependReactor("create", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		lease := action.(k8stesting.CreateAction).GetObject().(*coordinationv1.Lease).DeepCopy()
+		lease.ResourceVersion = strconv.FormatInt(rvSeq.Add(1), 10)
+		rvMu.Lock()
+		defer rvMu.Unlock()
+		err := kubeClient.Tracker().Create(coordinationv1.SchemeGroupVersion.WithResource("leases"), lease, action.GetNamespace())
+		return true, lease, err
+	})
+	kubeClient.PrependReactor("update", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		upd := action.(k8stesting.UpdateAction)
+		incoming := upd.GetObject().(*coordinationv1.Lease).DeepCopy()
+		rvMu.Lock()
+		defer rvMu.Unlock()
+		stored, getErr := kubeClient.Tracker().Get(coordinationv1.SchemeGroupVersion.WithResource("leases"), upd.GetNamespace(), incoming.Name)
+		if getErr != nil {
+			return true, nil, getErr
+		}
+		cur := stored.(*coordinationv1.Lease)
+		if cur.ResourceVersion != incoming.ResourceVersion {
+			return true, nil, apierrors.NewConflict(coordinationv1.Resource("leases"), incoming.Name, nil)
+		}
+		incoming.ResourceVersion = strconv.FormatInt(rvSeq.Add(1), 10)
+		if err := kubeClient.Tracker().Update(coordinationv1.SchemeGroupVersion.WithResource("leases"), incoming, upd.GetNamespace()); err != nil {
+			return true, nil, err
+		}
+		return true, incoming, nil
+	})
+
+	d := NewFakeDriver()
+	d.kubeClient = kubeClient
+	rp := &fileSharesResourceProvider{Driver: d}
+	id := MFSVolumeID{SubscriptionID: "sub", ResourceGroup: "rg", Name: "share"}
+	leaseName := mfsShareLeaseName(id)
+	ns := mfsLeaseNamespace(d)
+
+	lock, err := rp.acquireMFSShareLock(ctx, id, id.String())
+	require.NoError(t, err)
+	defer lock.Release()
+
+	for i := 0; i < 10; i++ {
+		snapName := "snap-" + strconv.Itoa(i)
+		require.NoError(t, lock.PersistPendingSnapshot(ctx, snapName, time.Now().UTC().Add(time.Minute), id.String()))
+	}
+
+	// Wait for at least one renewal after the last PersistPendingSnapshot to verify annotations are preserved and no 409 occurred.
+	initialCur, err := kubeClient.CoordinationV1().Leases(ns).Get(ctx, leaseName, metav1.GetOptions{})
+	require.NoError(t, err)
+	initialRV := initialCur.ResourceVersion
+	require.Eventually(t, func() bool {
+		cur, getErr := kubeClient.CoordinationV1().Leases(ns).Get(ctx, leaseName, metav1.GetOptions{})
+		return getErr == nil && cur.ResourceVersion != initialRV
+	}, 2*time.Second, 5*time.Millisecond)
+	assert.NoError(t, lock.Ctx().Err())
+
+	cur, err := kubeClient.CoordinationV1().Leases(ns).Get(ctx, leaseName, metav1.GetOptions{})
+	require.NoError(t, err)
+	for i := 0; i < 10; i++ {
+		assert.Contains(t, cur.Annotations[mfsPendingSnapshotsAnnotation], `"snap-`+strconv.Itoa(i)+`"`)
+	}
 }
 
 var _ = ginkgo.Describe("Cross-replica MFS share lock", func() {
@@ -797,6 +876,148 @@ var _ = ginkgo.Describe("Cross-replica MFS share lock", func() {
 		)
 		_, err = driverB.driver.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: shareHandle + "#pvc-1234"})
 		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		allLeases, listErr := kubeClient.CoordinationV1().Leases(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+		gomega.Expect(listErr).NotTo(gomega.HaveOccurred())
+		gomega.Expect(allLeases.Items).To(gomega.BeEmpty())
+	})
+
+	// Decisive R3 #1 crash test: intent is persisted on the Lease BEFORE CreateOrUpdate runs,
+	// so even if driverA crashes without running Release(), driverB reconciles it after Lease expiry.
+	ginkgo.It("persists pending snapshot before Azure PUT and blocks DeleteVolume after controllerA crash", func(ctx context.Context) {
+		origNow := mfsLockNow
+		origInterval := mfsShareLeaseRenewInterval
+		ginkgo.DeferCleanup(func() {
+			mfsLockNow = origNow
+			mfsShareLeaseRenewInterval = origInterval
+		})
+		var now atomic.Pointer[time.Time]
+		t0 := time.Date(2026, 12, 10, 20, 0, 0, 0, time.UTC)
+		now.Store(&t0)
+		mfsLockNow = func() time.Time { return *now.Load() }
+		mfsShareLeaseRenewInterval = 10 * time.Millisecond
+
+		share := &armfileshares.FileShare{
+			Tags: map[string]*string{consts.CreatedByTag: to.Ptr("azure"), mfsVolumeNameTag: to.Ptr("pvc-1234")},
+			Properties: &armfileshares.FileShareProperties{
+				ProvisionedStorageGiB: to.Ptr(int32(32)),
+			},
+		}
+
+		// Prevent driverA's renewer from renewing once crash time advances.
+		var crashed atomic.Bool
+		kubeClient.PrependReactor("update", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if crashed.Load() {
+				return true, nil, apierrors.NewInternalError(errors.New("driverA crashed"))
+			}
+			return false, nil, nil
+		})
+
+		driverA.computeFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(driverA.shareClient, nil)
+		driverA.computeFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(driverA.snapshotClient, nil)
+		driverA.shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil)
+		driverA.snapshotClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234", "snap-1").
+			Return(nil, newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found."))
+		driverA.snapshotClient.EXPECT().CreateOrUpdate(gomock.Any(), "other-rg", "pvc-1234", "snap-1", gomock.Any()).
+			DoAndReturn(func(callCtx context.Context, _, _, _ string, _ armfileshares.FileShareSnapshot) (*armfileshares.FileShareSnapshot, error) {
+				// Lease MUST already hold snap-1 before CreateOrUpdate executes.
+				lease, getErr := kubeClient.CoordinationV1().Leases(leaseNS).Get(ctx, leaseName, metav1.GetOptions{})
+				gomega.Expect(getErr).NotTo(gomega.HaveOccurred())
+				gomega.Expect(ptr.Deref(lease.Spec.HolderIdentity, "")).NotTo(gomega.BeEmpty())
+				gomega.Expect(lease.Annotations[mfsPendingSnapshotsAnnotation]).To(gomega.ContainSubstring(`"snap-1"`))
+
+				// Simulate driverA crashing: stop renewals and advance clock past Lease TTL so lockCtx cancels (releaseMFSLease skipped).
+				crashed.Store(true)
+				expired := t0.Add(2 * time.Minute)
+				now.Store(&expired)
+				select {
+				case <-callCtx.Done():
+				case <-time.After(2 * time.Second):
+					ginkgo.Fail("expected driverA lockCtx to cancel after simulated crash TTL expiry")
+				}
+				return nil, callCtx.Err()
+			})
+
+		_, err := driverA.driver.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
+			SourceVolumeId: shareHandle + "#pvc-1234",
+			Name:           "snap-1",
+		})
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Aborted))
+
+		// driverB takes over the expired Lease, sees snap-1, reconciles via Get, and refuses DeleteVolume.
+		crashed.Store(false)
+		driverB.computeFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(driverB.shareClient, nil)
+		driverB.computeFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(driverB.snapshotClient, nil)
+		driverB.shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil)
+		driverB.snapshotClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234", "snap-1").
+			Return(&armfileshares.FileShareSnapshot{}, nil)
+
+		_, err = driverB.driver.DeleteVolume(ctx, &csi.DeleteVolumeRequest{VolumeId: shareHandle + "#pvc-1234"})
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.FailedPrecondition))
+	})
+
+	ginkgo.DescribeTable("aborts CreateSnapshot before Azure PUT when persisting pending snapshot fails",
+		func(ctx context.Context, updateErr error, expectedCode codes.Code, clearReactor bool) {
+			share := &armfileshares.FileShare{
+				Tags: map[string]*string{consts.CreatedByTag: to.Ptr("azure"), mfsVolumeNameTag: to.Ptr("pvc-1234")},
+				Properties: &armfileshares.FileShareProperties{
+					ProvisionedStorageGiB: to.Ptr(int32(32)),
+				},
+			}
+			kubeClient.PrependReactor("update", "leases", func(k8stesting.Action) (bool, runtime.Object, error) {
+				return true, nil, updateErr
+			})
+
+			// Zero expectations on snapshotClient.CreateOrUpdate: must not be called.
+			driverA.computeFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(driverA.shareClient, nil)
+			driverA.computeFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(driverA.snapshotClient, nil)
+			driverA.shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil)
+			driverA.snapshotClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234", "snap-1").
+				Return(nil, newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found."))
+
+			_, err := driverA.driver.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
+				SourceVolumeId: shareHandle + "#pvc-1234",
+				Name:           "snap-1",
+			})
+			gomega.Expect(status.Code(err)).To(gomega.Equal(expectedCode))
+			gomega.Expect(driverA.driver.volumeLocks.TryAcquire(mfsVolumeLockKey(leaseID))).To(gomega.BeTrue())
+			driverA.driver.volumeLocks.Release(mfsVolumeLockKey(leaseID))
+			if clearReactor {
+				kubeClient.ReactionChain = kubeClient.ReactionChain[1:]
+				allLeases, listErr := kubeClient.CoordinationV1().Leases(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
+				gomega.Expect(listErr).NotTo(gomega.HaveOccurred())
+				gomega.Expect(allLeases.Items).To(gomega.BeEmpty())
+			}
+		},
+		ginkgo.Entry("transient 500 returns Unavailable", apierrors.NewInternalError(errors.New("etcd down")), codes.Unavailable, true),
+		ginkgo.Entry("409 Conflict returns Aborted", apierrors.NewConflict(coordinationv1.Resource("leases"), leaseName, nil), codes.Aborted, false),
+	)
+
+	ginkgo.It("clears persisted pending snapshot and deletes Lease on definitive 4xx CreateOrUpdate error", func(ctx context.Context) {
+		share := &armfileshares.FileShare{
+			Tags: map[string]*string{consts.CreatedByTag: to.Ptr("azure"), mfsVolumeNameTag: to.Ptr("pvc-1234")},
+			Properties: &armfileshares.FileShareProperties{
+				ProvisionedStorageGiB: to.Ptr(int32(32)),
+			},
+		}
+		driverA.computeFactory.EXPECT().GetFileSharesRPClientForSub("other-sub").Return(driverA.shareClient, nil)
+		driverA.computeFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(driverA.snapshotClient, nil)
+		driverA.shareClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234").Return(share, nil)
+		driverA.snapshotClient.EXPECT().Get(gomock.Any(), "other-rg", "pvc-1234", "snap-1").
+			Return(nil, newTestARMError(http.StatusNotFound, "ResourceNotFound", "The Resource was not found."))
+		driverA.snapshotClient.EXPECT().CreateOrUpdate(gomock.Any(), "other-rg", "pvc-1234", "snap-1", gomock.Any()).
+			DoAndReturn(func(context.Context, string, string, string, armfileshares.FileShareSnapshot) (*armfileshares.FileShareSnapshot, error) {
+				lease, getErr := kubeClient.CoordinationV1().Leases(leaseNS).Get(ctx, leaseName, metav1.GetOptions{})
+				gomega.Expect(getErr).NotTo(gomega.HaveOccurred())
+				gomega.Expect(lease.Annotations[mfsPendingSnapshotsAnnotation]).To(gomega.ContainSubstring(`"snap-1"`))
+				return nil, newTestARMError(http.StatusForbidden, "AuthorizationFailed", "denied")
+			})
+
+		_, err := driverA.driver.CreateSnapshot(ctx, &csi.CreateSnapshotRequest{
+			SourceVolumeId: shareHandle + "#pvc-1234",
+			Name:           "snap-1",
+		})
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.PermissionDenied))
 
 		allLeases, listErr := kubeClient.CoordinationV1().Leases(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 		gomega.Expect(listErr).NotTo(gomega.HaveOccurred())
