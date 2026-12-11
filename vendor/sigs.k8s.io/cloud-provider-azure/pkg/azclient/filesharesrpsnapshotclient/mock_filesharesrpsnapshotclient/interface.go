@@ -60,6 +60,46 @@ func (m *MockInterface) EXPECT() *MockInterfaceMockRecorder {
 	return m.recorder
 }
 
+// BeginCreateOrUpdate mocks base method.
+func (m *MockInterface) BeginCreateOrUpdate(ctx context.Context, resourceGroupName, parentResourceName, resourceName string, resourceParam armfileshares.FileShareSnapshot) (*armfileshares.FileShareSnapshot, string, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "BeginCreateOrUpdate", ctx, resourceGroupName, parentResourceName, resourceName, resourceParam)
+	ret0, _ := ret[0].(*armfileshares.FileShareSnapshot)
+	ret1, _ := ret[1].(string)
+	ret2, _ := ret[2].(error)
+	return ret0, ret1, ret2
+}
+
+// BeginCreateOrUpdate indicates an expected call of BeginCreateOrUpdate.
+func (mr *MockInterfaceMockRecorder) BeginCreateOrUpdate(ctx, resourceGroupName, parentResourceName, resourceName, resourceParam any) *MockInterfaceBeginCreateOrUpdateCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "BeginCreateOrUpdate", reflect.TypeOf((*MockInterface)(nil).BeginCreateOrUpdate), ctx, resourceGroupName, parentResourceName, resourceName, resourceParam)
+	return &MockInterfaceBeginCreateOrUpdateCall{Call: call}
+}
+
+// MockInterfaceBeginCreateOrUpdateCall wrap *gomock.Call
+type MockInterfaceBeginCreateOrUpdateCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockInterfaceBeginCreateOrUpdateCall) Return(result *armfileshares.FileShareSnapshot, resumeToken string, err error) *MockInterfaceBeginCreateOrUpdateCall {
+	c.Call = c.Call.Return(result, resumeToken, err)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockInterfaceBeginCreateOrUpdateCall) Do(f func(context.Context, string, string, string, armfileshares.FileShareSnapshot) (*armfileshares.FileShareSnapshot, string, error)) *MockInterfaceBeginCreateOrUpdateCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockInterfaceBeginCreateOrUpdateCall) DoAndReturn(f func(context.Context, string, string, string, armfileshares.FileShareSnapshot) (*armfileshares.FileShareSnapshot, string, error)) *MockInterfaceBeginCreateOrUpdateCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
 // CreateOrUpdate mocks base method.
 func (m *MockInterface) CreateOrUpdate(ctx context.Context, resourceGroupName, parentResourceName, resourceName string, resourceParam armfileshares.FileShareSnapshot) (*armfileshares.FileShareSnapshot, error) {
 	m.ctrl.T.Helper()
@@ -211,6 +251,45 @@ func (c *MockInterfaceListCall) Do(f func(context.Context, string, string) ([]*a
 
 // DoAndReturn rewrite *gomock.Call.DoAndReturn
 func (c *MockInterfaceListCall) DoAndReturn(f func(context.Context, string, string) ([]*armfileshares.FileShareSnapshot, error)) *MockInterfaceListCall {
+	c.Call = c.Call.DoAndReturn(f)
+	return c
+}
+
+// ResumeCreateOrUpdate mocks base method.
+func (m *MockInterface) ResumeCreateOrUpdate(ctx context.Context, resourceGroupName, resumeToken string) (*armfileshares.FileShareSnapshot, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "ResumeCreateOrUpdate", ctx, resourceGroupName, resumeToken)
+	ret0, _ := ret[0].(*armfileshares.FileShareSnapshot)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// ResumeCreateOrUpdate indicates an expected call of ResumeCreateOrUpdate.
+func (mr *MockInterfaceMockRecorder) ResumeCreateOrUpdate(ctx, resourceGroupName, resumeToken any) *MockInterfaceResumeCreateOrUpdateCall {
+	mr.mock.ctrl.T.Helper()
+	call := mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ResumeCreateOrUpdate", reflect.TypeOf((*MockInterface)(nil).ResumeCreateOrUpdate), ctx, resourceGroupName, resumeToken)
+	return &MockInterfaceResumeCreateOrUpdateCall{Call: call}
+}
+
+// MockInterfaceResumeCreateOrUpdateCall wrap *gomock.Call
+type MockInterfaceResumeCreateOrUpdateCall struct {
+	*gomock.Call
+}
+
+// Return rewrite *gomock.Call.Return
+func (c *MockInterfaceResumeCreateOrUpdateCall) Return(result *armfileshares.FileShareSnapshot, err error) *MockInterfaceResumeCreateOrUpdateCall {
+	c.Call = c.Call.Return(result, err)
+	return c
+}
+
+// Do rewrite *gomock.Call.Do
+func (c *MockInterfaceResumeCreateOrUpdateCall) Do(f func(context.Context, string, string) (*armfileshares.FileShareSnapshot, error)) *MockInterfaceResumeCreateOrUpdateCall {
+	c.Call = c.Call.Do(f)
+	return c
+}
+
+// DoAndReturn rewrite *gomock.Call.DoAndReturn
+func (c *MockInterfaceResumeCreateOrUpdateCall) DoAndReturn(f func(context.Context, string, string) (*armfileshares.FileShareSnapshot, error)) *MockInterfaceResumeCreateOrUpdateCall {
 	c.Call = c.Call.DoAndReturn(f)
 	return c
 }

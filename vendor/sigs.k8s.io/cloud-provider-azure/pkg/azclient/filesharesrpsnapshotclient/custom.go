@@ -18,6 +18,7 @@ package filesharesrpsnapshotclient
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/runtime"
@@ -28,10 +29,12 @@ import (
 )
 
 const (
-	GetOperationName            = "FileSharesRPSnapshotClient.Get"
-	CreateOrUpdateOperationName = "FileSharesRPSnapshotClient.CreateOrUpdate"
-	DeleteOperationName         = "FileSharesRPSnapshotClient.Delete"
-	ListOperationName           = "FileSharesRPSnapshotClient.List"
+	GetOperationName                  = "FileSharesRPSnapshotClient.Get"
+	CreateOrUpdateOperationName       = "FileSharesRPSnapshotClient.CreateOrUpdate"
+	BeginCreateOrUpdateOperationName  = "FileSharesRPSnapshotClient.BeginCreateOrUpdate"
+	ResumeCreateOrUpdateOperationName = "FileSharesRPSnapshotClient.ResumeCreateOrUpdate"
+	DeleteOperationName               = "FileSharesRPSnapshotClient.Delete"
+	ListOperationName                 = "FileSharesRPSnapshotClient.List"
 )
 
 // Get gets a snapshot of a file share.
@@ -56,6 +59,54 @@ func (client *Client) CreateOrUpdate(ctx context.Context, resourceGroupName stri
 	defer endSpan(err)
 
 	resp, err := utils.NewPollerWrapper(client.BeginCreateOrUpdateFileShareSnapshot(ctx, resourceGroupName, parentResourceName, resourceName, resourceParam, nil)).WaitforPollerResp(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if resp != nil {
+		return &resp.FileShareSnapshot, nil
+	}
+	return nil, nil
+}
+
+// BeginCreateOrUpdate submits the snapshot PUT without waiting for LRO polling.
+// If the operation completes synchronously (poller.Done()), it returns the snapshot and an empty resume token.
+// Otherwise it returns (nil, resumeToken, nil) so the caller can persist and resume polling via ResumeCreateOrUpdate.
+func (client *Client) BeginCreateOrUpdate(ctx context.Context, resourceGroupName string, parentResourceName string, resourceName string, resourceParam armfileshares.FileShareSnapshot) (result *armfileshares.FileShareSnapshot, resumeToken string, err error) {
+	metricsCtx := metrics.BeginARMRequest(client.subscriptionID, resourceGroupName, "FileSharesRPSnapshot", "begin_create_or_update")
+	defer func() { metricsCtx.Observe(ctx, err) }()
+	ctx, endSpan := runtime.StartSpan(ctx, BeginCreateOrUpdateOperationName, client.tracer, nil)
+	defer func() { endSpan(err) }()
+
+	poller, err := client.BeginCreateOrUpdateFileShareSnapshot(ctx, resourceGroupName, parentResourceName, resourceName, resourceParam, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	if poller.Done() {
+		resp, resErr := poller.Result(ctx)
+		if resErr != nil {
+			return nil, "", resErr
+		}
+		return &resp.FileShareSnapshot, "", nil
+	}
+	token, err := poller.ResumeToken()
+	if err != nil {
+		return nil, "", err
+	}
+	return nil, token, nil
+}
+
+// ResumeCreateOrUpdate resumes polling an in-progress snapshot LRO from resumeToken until completion.
+func (client *Client) ResumeCreateOrUpdate(ctx context.Context, resourceGroupName string, resumeToken string) (result *armfileshares.FileShareSnapshot, err error) {
+	if resumeToken == "" {
+		return nil, errors.New("resumeToken cannot be empty")
+	}
+	metricsCtx := metrics.BeginARMRequest(client.subscriptionID, resourceGroupName, "FileSharesRPSnapshot", "resume_create_or_update")
+	defer func() { metricsCtx.Observe(ctx, err) }()
+	ctx, endSpan := runtime.StartSpan(ctx, ResumeCreateOrUpdateOperationName, client.tracer, nil)
+	defer func() { endSpan(err) }()
+
+	opts := &armfileshares.FileShareSnapshotsClientBeginCreateOrUpdateFileShareSnapshotOptions{ResumeToken: resumeToken}
+	resp, err := utils.NewPollerWrapper(client.BeginCreateOrUpdateFileShareSnapshot(ctx, "", "", "", armfileshares.FileShareSnapshot{}, opts)).WaitforPollerResp(ctx)
 	if err != nil {
 		return nil, err
 	}

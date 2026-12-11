@@ -30,6 +30,8 @@ import (
 type Interface interface {
 	Get(ctx context.Context, resourceGroupName string, parentResourceName string, resourceName string) (result *armfileshares.FileShareSnapshot, err error)
 	CreateOrUpdate(ctx context.Context, resourceGroupName string, parentResourceName string, resourceName string, resourceParam armfileshares.FileShareSnapshot) (result *armfileshares.FileShareSnapshot, err error)
+	BeginCreateOrUpdate(ctx context.Context, resourceGroupName string, parentResourceName string, resourceName string, resourceParam armfileshares.FileShareSnapshot) (result *armfileshares.FileShareSnapshot, resumeToken string, err error)
+	ResumeCreateOrUpdate(ctx context.Context, resourceGroupName string, resumeToken string) (result *armfileshares.FileShareSnapshot, err error)
 	Delete(ctx context.Context, resourceGroupName string, parentResourceName string, resourceName string) (err error)
 	// List returns every snapshot of the file share, across all pages.
 	List(ctx context.Context, resourceGroupName string, parentResourceName string) (result []*armfileshares.FileShareSnapshot, err error)
