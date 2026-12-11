@@ -1783,4 +1783,91 @@ var _ = ginkgo.Describe("Cross-replica MFS share lock", func() {
 		gomega.Expect(listErr).NotTo(gomega.HaveOccurred())
 		gomega.Expect(allLeases.Items).To(gomega.BeEmpty())
 	})
+
+	// Non-waiting R4 #3 takeover test: VerifyHeld aborts DeleteSnapshot synchronously before client.Delete
+	// when another controller steals the Lease while ResumeCreateOrUpdate is in flight.
+	ginkgo.It("aborts DeleteSnapshot synchronously via VerifyHeld before Azure Delete when Lease ownership transfers", func(ctx context.Context) {
+		origInterval := mfsShareLeaseRenewInterval
+		ginkgo.DeferCleanup(func() {
+			mfsShareLeaseRenewInterval = origInterval
+		})
+		// Disable background renewal so lockCtx stays live until VerifyHeld detects the takeover.
+		mfsShareLeaseRenewInterval = time.Hour
+
+		var stolen atomic.Bool
+		kubeClient.PrependReactor("update", "leases", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if !stolen.Load() {
+				return false, nil, nil
+			}
+			upd, ok := action.(k8stesting.UpdateAction)
+			if !ok {
+				return false, nil, nil
+			}
+			incoming, ok := upd.GetObject().(*coordinationv1.Lease)
+			if !ok {
+				return false, nil, nil
+			}
+			if ptr.Deref(incoming.Spec.HolderIdentity, "") != "driver-b-holder" {
+				return true, nil, apierrors.NewConflict(coordinationv1.Resource("leases"), incoming.Name, errors.New("holder changed"))
+			}
+			return false, nil, nil
+		})
+
+		_, err := kubeClient.CoordinationV1().Leases(leaseNS).Create(ctx, &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: leaseName,
+				Annotations: map[string]string{
+					mfsPendingSnapshotsAnnotation: encodeMFSPendingSnapshots(map[string]mfsPendingSnapshot{
+						"snap-1": {RecordedAt: time.Now().UTC(), ResumeToken: "tok-takeover"},
+					}),
+				},
+			},
+		}, metav1.CreateOptions{})
+		gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+		var capturedLockCtx context.Context
+		driverA.computeFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(driverA.snapshotClient, nil)
+		driverA.snapshotClient.EXPECT().ResumeCreateOrUpdate(gomock.Any(), "other-rg", "tok-takeover").
+			DoAndReturn(func(callCtx context.Context, _, _ string) (*armfileshares.FileShareSnapshot, error) {
+				capturedLockCtx = callCtx
+				gomega.Expect(kubeClient.CoordinationV1().Leases(leaseNS).Delete(ctx, leaseName, metav1.DeleteOptions{})).To(gomega.Succeed())
+				nowMicro := metav1.NowMicro()
+				_, createErr := kubeClient.CoordinationV1().Leases(leaseNS).Create(ctx, &coordinationv1.Lease{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: leaseName,
+						Annotations: map[string]string{
+							mfsPendingSnapshotsAnnotation: encodeMFSPendingSnapshots(map[string]mfsPendingSnapshot{
+								"snap-1": {RecordedAt: time.Now().UTC(), ResumeToken: "tok-takeover"},
+							}),
+						},
+					},
+					Spec: coordinationv1.LeaseSpec{
+						HolderIdentity:       to.Ptr("driver-b-holder"),
+						LeaseDurationSeconds: to.Ptr(int32(60)),
+						AcquireTime:          &nowMicro,
+						RenewTime:            &nowMicro,
+					},
+				}, metav1.CreateOptions{})
+				gomega.Expect(createErr).NotTo(gomega.HaveOccurred())
+				stolen.Store(true)
+				return &armfileshares.FileShareSnapshot{}, nil
+			})
+
+		// Zero expectations on driverA.snapshotClient.Delete: VerifyHeld must abort before Azure Delete.
+		_, err = driverA.driver.DeleteSnapshot(ctx, &csi.DeleteSnapshotRequest{
+			SnapshotId: shareHandle + "/fileShareSnapshots/snap-1",
+		})
+		gomega.Expect(status.Code(err)).To(gomega.Equal(codes.Aborted))
+		gomega.Expect(capturedLockCtx).NotTo(gomega.BeNil())
+		gomega.Expect(capturedLockCtx.Err()).To(gomega.HaveOccurred())
+		gomega.Expect(errors.Is(context.Cause(capturedLockCtx), errMFSLeaseLost)).To(gomega.BeTrue())
+		gomega.Expect(context.Cause(capturedLockCtx).Error()).To(gomega.ContainSubstring("ownership transferred to driver-b-holder"))
+
+		lease, getErr := kubeClient.CoordinationV1().Leases(leaseNS).Get(ctx, leaseName, metav1.GetOptions{})
+		gomega.Expect(getErr).NotTo(gomega.HaveOccurred())
+		gomega.Expect(ptr.Deref(lease.Spec.HolderIdentity, "")).To(gomega.Equal("driver-b-holder"))
+		gomega.Expect(lease.Annotations[mfsPendingSnapshotsAnnotation]).To(gomega.ContainSubstring(`"snap-1"`))
+		gomega.Expect(driverA.driver.volumeLocks.TryAcquire(mfsVolumeLockKey(leaseID))).To(gomega.BeTrue())
+		driverA.driver.volumeLocks.Release(mfsVolumeLockKey(leaseID))
+	})
 })

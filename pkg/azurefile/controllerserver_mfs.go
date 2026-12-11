@@ -1268,6 +1268,9 @@ func (d *fileSharesResourceProvider) deleteSnapshot(ctx context.Context, req *cs
 		}
 	}
 
+	if lockErr := lock.VerifyHeld(lockCtx, snapshotID); lockErr != nil {
+		return nil, lockErr
+	}
 	klog.V(2).Infof("begin to delete snapshot(%s)", id)
 	start := time.Now()
 	// The service ends the delete of a snapshot that does not exist with success. A 404 means that the file share or its
