@@ -1560,9 +1560,9 @@ var _ = ginkgo.Describe("CreateSnapshot for Microsoft.FileShares", func() {
 		return snapshotClient.EXPECT().Get(requestContext, "other-rg", "pvc-1234", snapshotName).Return(snapshot, err).Call
 	}
 	expectCreate := func(metadata map[string]*string, result *armfileshares.FileShareSnapshot, err error) *gomock.Call {
-		return snapshotClient.EXPECT().CreateOrUpdate(requestContext, "other-rg", "pvc-1234", snapshotName, armfileshares.FileShareSnapshot{
+		return snapshotClient.EXPECT().BeginCreateOrUpdate(requestContext, "other-rg", "pvc-1234", snapshotName, armfileshares.FileShareSnapshot{
 			Properties: &armfileshares.FileShareSnapshotProperties{InitiatorID: to.Ptr(shareID), Metadata: metadata},
-		}).Return(result, err).Call
+		}).Return(result, "", err).Call
 	}
 	response := func(sourceVolumeID string, sizeBytes int64) *csi.CreateSnapshotResponse {
 		return &csi.CreateSnapshotResponse{Snapshot: &csi.Snapshot{
@@ -1623,10 +1623,10 @@ var _ = ginkgo.Describe("CreateSnapshot for Microsoft.FileShares", func() {
 			expectShare(shareWithSize(to.Ptr(int32(32))), nil),
 			expectSnapshotClient(),
 			expectSnapshot(nil, missingSnapshot),
-			snapshotClient.EXPECT().CreateOrUpdate(requestContext, "other-rg", "pvc-1234", snapshotName, gomock.Any()).DoAndReturn(
-				func(callCtx context.Context, _, _, _ string, _ armfileshares.FileShareSnapshot) (*armfileshares.FileShareSnapshot, error) {
+			snapshotClient.EXPECT().BeginCreateOrUpdate(requestContext, "other-rg", "pvc-1234", snapshotName, gomock.Any()).DoAndReturn(
+				func(callCtx context.Context, _, _, _ string, _ armfileshares.FileShareSnapshot) (*armfileshares.FileShareSnapshot, string, error) {
 					_, deleteErr = d.DeleteVolume(callCtx, &csi.DeleteVolumeRequest{VolumeId: shareID})
-					return existingSnapshot, nil
+					return existingSnapshot, "", nil
 				}),
 		)
 
@@ -1845,9 +1845,9 @@ var _ = ginkgo.Describe("CreateSnapshot for Microsoft.FileShares", func() {
 			shareClient.EXPECT().Get(requestContext, "Other-RG", "PVC-1234").Return(shareWithSize(to.Ptr(int32(32))), nil).Call,
 			computeClientFactory.EXPECT().GetFileSharesRPSnapshotClientForSub("other-sub").Return(snapshotClient, nil),
 			snapshotClient.EXPECT().Get(requestContext, "Other-RG", "PVC-1234", snapshotName).Return(nil, missingSnapshot).Call,
-			snapshotClient.EXPECT().CreateOrUpdate(requestContext, "Other-RG", "PVC-1234", snapshotName, armfileshares.FileShareSnapshot{
+			snapshotClient.EXPECT().BeginCreateOrUpdate(requestContext, "Other-RG", "PVC-1234", snapshotName, armfileshares.FileShareSnapshot{
 				Properties: &armfileshares.FileShareSnapshotProperties{InitiatorID: to.Ptr(mixedShareID)},
-			}).Return(existingSnapshot, nil).Call,
+			}).Return(existingSnapshot, "", nil).Call,
 		)
 
 		resp, err := createSnapshot(ctx, &csi.CreateSnapshotRequest{SourceVolumeId: mixedShareID, Name: snapshotName})
@@ -1866,9 +1866,9 @@ var _ = ginkgo.Describe("CreateSnapshot for Microsoft.FileShares", func() {
 				expectShare(shareWithSize(to.Ptr(int32(32))), nil),
 				expectSnapshotClient(),
 				snapshotClient.EXPECT().Get(requestContext, "other-rg", "pvc-1234", name).Return(nil, missingSnapshot).Call,
-				snapshotClient.EXPECT().CreateOrUpdate(requestContext, "other-rg", "pvc-1234", name, armfileshares.FileShareSnapshot{
+				snapshotClient.EXPECT().BeginCreateOrUpdate(requestContext, "other-rg", "pvc-1234", name, armfileshares.FileShareSnapshot{
 					Properties: &armfileshares.FileShareSnapshotProperties{InitiatorID: to.Ptr(shareID), Metadata: expectedMetadata},
-				}).Return(existingSnapshot, nil).Call,
+				}).Return(existingSnapshot, "", nil).Call,
 			)
 
 			resp, err := createSnapshot(ctx, &csi.CreateSnapshotRequest{SourceVolumeId: shareID, Name: name, Parameters: map[string]string{"metadata": metadataParameter}})
@@ -2006,9 +2006,9 @@ var _ = ginkgo.Describe("CreateSnapshot for Microsoft.FileShares", func() {
 		expectShare(shareWithSize(to.Ptr(int32(32))), nil)
 		expectSnapshotClient()
 		expectSnapshot(nil, missingSnapshot)
-		snapshotClient.EXPECT().CreateOrUpdate(requestContext, "other-rg", "pvc-1234", snapshotName, gomock.Any()).DoAndReturn(
-			func(callCtx context.Context, _, _, _ string, _ armfileshares.FileShareSnapshot) (*armfileshares.FileShareSnapshot, error) {
-				return nil, callCtx.Err()
+		snapshotClient.EXPECT().BeginCreateOrUpdate(requestContext, "other-rg", "pvc-1234", snapshotName, gomock.Any()).DoAndReturn(
+			func(callCtx context.Context, _, _, _ string, _ armfileshares.FileShareSnapshot) (*armfileshares.FileShareSnapshot, string, error) {
+				return nil, "", callCtx.Err()
 			})
 
 		resp, err := createSnapshot(expired, request(nil))

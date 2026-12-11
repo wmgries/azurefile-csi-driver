@@ -131,13 +131,19 @@ func isMFSLeaseExpired(lease *coordinationv1.Lease, now time.Time) bool {
 	return !ref.Add(time.Duration(ttl) * time.Second).After(now)
 }
 
+// mfsPendingSnapshot records an unresolved CreateSnapshot intent and optional ARM LRO resume token.
+type mfsPendingSnapshot struct {
+	RecordedAt  time.Time `json:"recordedAt"`
+	ResumeToken string    `json:"resumeToken,omitempty"`
+}
+
 // mfsShareLock represents an acquired per-share lock and pending-snapshot state
 // synchronized with the Kubernetes Lease via leaseMu.
 type mfsShareLock struct {
 	ctx       context.Context
 	releaseFn func()
 	mu        sync.Mutex
-	pending   map[string]time.Time
+	pending   map[string]mfsPendingSnapshot
 	dirty     bool
 
 	leaseMu      sync.Mutex
@@ -160,7 +166,7 @@ func (l *mfsShareLock) Release() {
 	}
 }
 
-func (l *mfsShareLock) PendingSnapshots() map[string]time.Time {
+func (l *mfsShareLock) PendingSnapshots() map[string]mfsPendingSnapshot {
 	if l == nil {
 		return nil
 	}
@@ -172,24 +178,35 @@ func (l *mfsShareLock) PendingSnapshots() map[string]time.Time {
 	return maps.Clone(l.pending)
 }
 
-func insertMFSPendingSnapshot(pending map[string]time.Time, name string, recordedAt time.Time) error {
+func (l *mfsShareLock) PendingSnapshot(name string) (mfsPendingSnapshot, bool) {
+	if l == nil || name == "" {
+		return mfsPendingSnapshot{}, false
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	entry, ok := l.pending[name]
+	return entry, ok
+}
+
+func insertMFSPendingSnapshot(pending map[string]mfsPendingSnapshot, name string, entry mfsPendingSnapshot) error {
 	if _, exists := pending[name]; !exists && len(pending) >= mfsMaxPendingSnapshots {
 		return status.Errorf(codes.ResourceExhausted, "share has reached the maximum of %d unresolved pending snapshots", mfsMaxPendingSnapshots)
 	}
-	pending[name] = recordedAt.UTC()
+	entry.RecordedAt = entry.RecordedAt.UTC()
+	pending[name] = entry
 	return nil
 }
 
-func (l *mfsShareLock) SetPendingSnapshot(name string, recordedAt time.Time) error {
+func (l *mfsShareLock) SetPendingSnapshot(name string, entry mfsPendingSnapshot) error {
 	if l == nil || name == "" {
 		return nil
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if l.pending == nil {
-		l.pending = make(map[string]time.Time)
+		l.pending = make(map[string]mfsPendingSnapshot)
 	}
-	if err := insertMFSPendingSnapshot(l.pending, name, recordedAt); err != nil {
+	if err := insertMFSPendingSnapshot(l.pending, name, entry); err != nil {
 		return err
 	}
 	l.dirty = true
@@ -271,19 +288,19 @@ func (l *mfsShareLock) VerifyHeld(ctx context.Context, errTarget string) error {
 
 // PersistPendingSnapshot writes snapshot intent to the Lease before calling Azure.
 // It fails closed at mfsMaxPendingSnapshots and serializes with renewMFSShareLease via leaseMu.
-func (l *mfsShareLock) PersistPendingSnapshot(ctx context.Context, name string, recordedAt time.Time, errTarget string) error {
+func (l *mfsShareLock) PersistPendingSnapshot(ctx context.Context, name string, entry mfsPendingSnapshot, errTarget string) error {
 	if l == nil || name == "" {
 		return nil
 	}
 	if l.leaseClient == nil {
-		return l.SetPendingSnapshot(name, recordedAt)
+		return l.SetPendingSnapshot(name, entry)
 	}
 
 	candidate := l.PendingSnapshots()
 	if candidate == nil {
-		candidate = make(map[string]time.Time)
+		candidate = make(map[string]mfsPendingSnapshot)
 	}
-	if err := insertMFSPendingSnapshot(candidate, name, recordedAt); err != nil {
+	if err := insertMFSPendingSnapshot(candidate, name, entry); err != nil {
 		return err
 	}
 	return l.persistPendingMap(ctx, candidate, fmt.Sprintf("persist pending snapshot %q", name), errTarget)
@@ -307,7 +324,7 @@ func (l *mfsShareLock) PersistClearPendingSnapshot(ctx context.Context, name, er
 	return l.persistPendingMap(ctx, candidate, fmt.Sprintf("clear pending snapshot %q", name), errTarget)
 }
 
-func (l *mfsShareLock) persistPendingMap(ctx context.Context, candidate map[string]time.Time, action, errTarget string) error {
+func (l *mfsShareLock) persistPendingMap(ctx context.Context, candidate map[string]mfsPendingSnapshot, action, errTarget string) error {
 	l.leaseMu.Lock()
 	defer l.leaseMu.Unlock()
 
@@ -374,31 +391,51 @@ func (l *mfsShareLock) persistPendingMap(ctx context.Context, candidate map[stri
 	return nil
 }
 
-func (l *mfsShareLock) snapshotPending() (map[string]time.Time, bool) {
+func (l *mfsShareLock) snapshotPending() (map[string]mfsPendingSnapshot, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return maps.Clone(l.pending), l.dirty
 }
 
-func parseMFSPendingSnapshots(annotations map[string]string) (map[string]time.Time, error) {
+func parseMFSPendingSnapshots(annotations map[string]string) (map[string]mfsPendingSnapshot, error) {
 	raw, ok := annotations[mfsPendingSnapshotsAnnotation]
 	if !ok || strings.TrimSpace(raw) == "" {
 		return nil, nil
 	}
-	var parsed map[string]time.Time
-	if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &rawMap); err != nil {
 		return nil, fmt.Errorf("invalid %s annotation: %w", mfsPendingSnapshotsAnnotation, err)
+	}
+	parsed := make(map[string]mfsPendingSnapshot, len(rawMap))
+	for k, v := range rawMap {
+		trimmed := strings.TrimSpace(string(v))
+		if strings.HasPrefix(trimmed, `"`) {
+			var ts time.Time
+			if err := json.Unmarshal(v, &ts); err != nil {
+				return nil, fmt.Errorf("invalid %s timestamp for %q: %w", mfsPendingSnapshotsAnnotation, k, err)
+			}
+			parsed[k] = mfsPendingSnapshot{RecordedAt: ts.UTC()}
+			continue
+		}
+		var entry mfsPendingSnapshot
+		if err := json.Unmarshal(v, &entry); err != nil || entry.RecordedAt.IsZero() {
+			return nil, fmt.Errorf("invalid %s entry for %q", mfsPendingSnapshotsAnnotation, k)
+		}
+		entry.RecordedAt = entry.RecordedAt.UTC()
+		parsed[k] = entry
 	}
 	return parsed, nil
 }
 
-func encodeMFSPendingSnapshots(pending map[string]time.Time) string {
+func encodeMFSPendingSnapshots(pending map[string]mfsPendingSnapshot) string {
 	if len(pending) == 0 {
 		return ""
 	}
-	ordered := make(map[string]string, len(pending))
+	ordered := make(map[string]mfsPendingSnapshot, len(pending))
 	for _, k := range slices.Sorted(maps.Keys(pending)) {
-		ordered[k] = pending[k].UTC().Format(time.RFC3339Nano)
+		entry := pending[k]
+		entry.RecordedAt = entry.RecordedAt.UTC()
+		ordered[k] = entry
 	}
 	data, _ := json.Marshal(ordered)
 	return string(data)
@@ -645,7 +682,7 @@ func renewMFSShareLease(
 	}
 }
 
-func releaseMFSLease(leaseClient coordinationclientv1.LeaseInterface, leaseName, holderID string, stagedPending map[string]time.Time, dirty bool) {
+func releaseMFSLease(leaseClient coordinationclientv1.LeaseInterface, leaseName, holderID string, stagedPending map[string]mfsPendingSnapshot, dirty bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), mfsShareLeaseReleaseTimeout)
 	defer cancel()
 

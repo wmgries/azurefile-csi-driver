@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"net/http"
 	"slices"
 	"sort"
 	"strconv"
@@ -1017,24 +1018,69 @@ func (d *fileSharesResourceProvider) createSnapshot(ctx context.Context, req *cs
 	if lockErr := checkMFSLockContext(lockCtx, sourceVolumeID); lockErr != nil {
 		return nil, lockErr
 	}
-	if err := lock.PersistPendingSnapshot(lockCtx, snapshotName, mfsLockNow(), sourceVolumeID); err != nil {
-		return nil, err
+	existingPending, wasPending := lock.PendingSnapshot(snapshotName)
+	if wasPending && existingPending.ResumeToken != "" {
+		klog.V(2).Infof("resuming pending snapshot(%s)", snapshotID)
+		snapshot, resumeErr := snapshotClient.ResumeCreateOrUpdate(lockCtx, shareID.ResourceGroup, existingPending.ResumeToken)
+		if resumeErr == nil {
+			lock.ClearPendingSnapshot(snapshotName)
+			return newMFSCreateSnapshotResponse(snapshot, *snapshotID, sourceVolumeID, sizeBytes)
+		}
+		if lockErr := checkMFSLockContext(lockCtx, sourceVolumeID); lockErr != nil {
+			return nil, lockErr
+		}
+		if isTerminalSnapshotLROFailure(resumeErr) {
+			lock.ClearPendingSnapshot(snapshotName)
+			return nil, toMFSStatusError(resumeErr, snapshotID.String())
+		}
+		if !isExpiredOrMissingResumeTokenError(resumeErr) {
+			return nil, toMFSStatusError(resumeErr, snapshotID.String())
+		}
+		klog.Warningf("resume token for snapshot(%s) is no longer valid (%v); re-submitting PUT", snapshotID, resumeErr)
+	}
+
+	recordedAt := mfsLockNow()
+	if wasPending && !existingPending.RecordedAt.IsZero() {
+		recordedAt = existingPending.RecordedAt
+	}
+	if !wasPending {
+		if err := lock.PersistPendingSnapshot(lockCtx, snapshotName, mfsPendingSnapshot{RecordedAt: recordedAt}, sourceVolumeID); err != nil {
+			return nil, err
+		}
 	}
 	klog.V(2).Infof("begin to create snapshot(%s)", snapshotID)
 	start := time.Now()
 	// Differs from classic: the driver does not switch to the data plane when ARM throttles. The error is Unavailable,
 	// and the sidecar tries again.
-	snapshot, err = snapshotClient.CreateOrUpdate(lockCtx, shareID.ResourceGroup, shareID.Name, snapshotName, armfileshares.FileShareSnapshot{
+	snapshot, resumeToken, err := snapshotClient.BeginCreateOrUpdate(lockCtx, shareID.ResourceGroup, shareID.Name, snapshotName, armfileshares.FileShareSnapshot{
 		Properties: &armfileshares.FileShareSnapshotProperties{InitiatorID: to.Ptr(shareID.String()), Metadata: metadata},
 	})
 	if err != nil {
 		if lockErr := checkMFSLockContext(lockCtx, sourceVolumeID); lockErr != nil {
 			return nil, lockErr
 		}
-		if !isAmbiguousSnapshotCreateError(lockCtx, err) {
+		if !wasPending && isDefinitiveSnapshotSubmitError(lockCtx, err) {
 			lock.ClearPendingSnapshot(snapshotName)
 		}
 		return nil, toMFSStatusError(err, snapshotID.String())
+	}
+	if resumeToken != "" {
+		if err := lock.PersistPendingSnapshot(lockCtx, snapshotName, mfsPendingSnapshot{
+			RecordedAt:  recordedAt,
+			ResumeToken: resumeToken,
+		}, sourceVolumeID); err != nil {
+			return nil, err
+		}
+		snapshot, err = snapshotClient.ResumeCreateOrUpdate(lockCtx, shareID.ResourceGroup, resumeToken)
+		if err != nil {
+			if lockErr := checkMFSLockContext(lockCtx, sourceVolumeID); lockErr != nil {
+				return nil, lockErr
+			}
+			if isTerminalSnapshotLROFailure(err) {
+				lock.ClearPendingSnapshot(snapshotName)
+			}
+			return nil, toMFSStatusError(err, snapshotID.String())
+		}
 	}
 	lock.ClearPendingSnapshot(snapshotName)
 	klog.V(2).Infof("created snapshot %s in %s", snapshotID, time.Since(start).Round(time.Millisecond))
@@ -1061,18 +1107,46 @@ func checkMFSShareOwner(share *armfileshares.FileShare, id MFSVolumeID) error {
 	return nil
 }
 
-func isAmbiguousSnapshotCreateError(ctx context.Context, err error) bool {
+var mfsPendingSnapshotResumeTimeout = 10 * time.Second
+
+// isDefinitiveSnapshotSubmitError reports whether an error from BeginCreateOrUpdate (initial PUT,
+// before any 202 Accepted LRO exists) proves the snapshot create was rejected by ARM.
+func isDefinitiveSnapshotSubmitError(ctx context.Context, err error) bool {
 	if ctx.Err() != nil ||
 		errors.Is(err, context.DeadlineExceeded) ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, retryrepectthrottled.ErrTooManyRequest) {
-		return true
+		return false
 	}
 	var respErr *azcore.ResponseError
 	if !errors.As(err, &respErr) {
-		return true
+		return false
 	}
-	return respErr.StatusCode >= 500
+	return respErr.StatusCode >= 400 && respErr.StatusCode < 500 &&
+		respErr.StatusCode != 408 && respErr.StatusCode != 429
+}
+
+// isTerminalSnapshotLROFailure reports whether an error from ResumeCreateOrUpdate represents a
+// terminal LRO Failed/Canceled outcome (azcore surfaces the 2xx async-op poll response as ResponseError).
+func isTerminalSnapshotLROFailure(err error) bool {
+	var respErr *azcore.ResponseError
+	if !errors.As(err, &respErr) {
+		return false
+	}
+	return respErr.StatusCode >= 200 && respErr.StatusCode < 300
+}
+
+// isExpiredOrMissingResumeTokenError reports whether polling an LRO resume token failed because the
+// operation URL expired or is no longer recognized by ARM (400/404/410), so callers can fall back
+// to token-less handling instead of wedging on the stale token.
+func isExpiredOrMissingResumeTokenError(err error) bool {
+	var respErr *azcore.ResponseError
+	if !errors.As(err, &respErr) {
+		return false
+	}
+	return respErr.StatusCode == http.StatusBadRequest ||
+		respErr.StatusCode == http.StatusNotFound ||
+		respErr.StatusCode == http.StatusGone
 }
 
 func reconcileMFSPendingSnapshots(ctx context.Context, snapshotClient filesharesrpsnapshotclient.Interface, lock *mfsShareLock, id MFSVolumeID) error {
@@ -1081,11 +1155,27 @@ func reconcileMFSPendingSnapshots(ctx context.Context, snapshotClient fileshares
 		return nil
 	}
 	for _, snapName := range slices.Sorted(maps.Keys(pending)) {
+		entry := pending[snapName]
 		_, err := snapshotClient.Get(ctx, id.ResourceGroup, id.Name, snapName)
 		if err == nil {
 			return status.Errorf(codes.FailedPrecondition, "cannot delete file share %s because it has snapshot %q: delete the snapshot first", id, snapName)
 		}
 		if isMFSNotFound(err) {
+			if entry.ResumeToken != "" {
+				pollCtx, cancel := context.WithTimeout(ctx, mfsPendingSnapshotResumeTimeout)
+				_, resumeErr := snapshotClient.ResumeCreateOrUpdate(pollCtx, id.ResourceGroup, entry.ResumeToken)
+				cancel()
+				if resumeErr == nil {
+					return status.Errorf(codes.FailedPrecondition, "cannot delete file share %s because it has snapshot %q: delete the snapshot first", id, snapName)
+				}
+				if lockErr := checkMFSLockContext(ctx, id.String()); lockErr != nil {
+					return lockErr
+				}
+				if isTerminalSnapshotLROFailure(resumeErr) {
+					lock.ClearPendingSnapshot(snapName)
+					continue
+				}
+			}
 			return status.Errorf(codes.FailedPrecondition, "cannot delete file share %s because snapshot %q has an unresolved create outcome: retry CreateSnapshot or run DeleteSnapshot to resolve it", id, snapName)
 		}
 		if lockErr := checkMFSLockContext(ctx, id.String()); lockErr != nil {
@@ -1159,6 +1249,25 @@ func (d *fileSharesResourceProvider) deleteSnapshot(ctx context.Context, req *cs
 		return nil, err
 	}
 
+	pendingEntry, wasPending := lock.PendingSnapshot(id.Snapshot)
+	lroFailed := false
+	if wasPending && pendingEntry.ResumeToken != "" {
+		_, resumeErr := client.ResumeCreateOrUpdate(lockCtx, id.Share.ResourceGroup, pendingEntry.ResumeToken)
+		if resumeErr != nil {
+			if lockErr := checkMFSLockContext(lockCtx, snapshotID); lockErr != nil {
+				return nil, lockErr
+			}
+			if isTerminalSnapshotLROFailure(resumeErr) {
+				lroFailed = true
+			} else if isExpiredOrMissingResumeTokenError(resumeErr) {
+				klog.Warningf("resume token for snapshot(%s) is no longer valid (%v); falling back to Delete", id, resumeErr)
+				pendingEntry.ResumeToken = ""
+			} else {
+				return nil, toMFSStatusError(resumeErr, snapshotID)
+			}
+		}
+	}
+
 	klog.V(2).Infof("begin to delete snapshot(%s)", id)
 	start := time.Now()
 	// The service ends the delete of a snapshot that does not exist with success. A 404 means that the file share or its
@@ -1171,6 +1280,20 @@ func (d *fileSharesResourceProvider) deleteSnapshot(ctx context.Context, req *cs
 		}
 		if !isMFSNotFound(err) {
 			return nil, toMFSStatusError(err, id.String())
+		}
+		if wasPending && pendingEntry.ResumeToken == "" && !lroFailed {
+			// If the share itself is gone (404), the pending create cannot materialize; otherwise keep the marker.
+			shareGone := false
+			if shareClient, shareClientErr := d.getFileSharesRPClientForSub(id.Share.SubscriptionID); shareClientErr == nil {
+				if _, shareErr := shareClient.Get(lockCtx, id.Share.ResourceGroup, id.Share.Name); isMFSNotFound(shareErr) {
+					shareGone = true
+				} else if lockErr := checkMFSLockContext(lockCtx, snapshotID); lockErr != nil {
+					return nil, lockErr
+				}
+			}
+			if !shareGone {
+				return nil, status.Errorf(codes.Aborted, "snapshot %s has an unresolved create without an operation token; retry delete after create settles", snapshotID)
+			}
 		}
 		klog.Warningf("DeleteSnapshot(%s) failed with error(%v), return as success", id, err)
 	} else {
